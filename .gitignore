@@ -13,6 +13,7 @@
 # --- 2. Izinkan hanya berkas & folder proyek ---
 !/.gitignore
 !/README.md
+!/docs/
 !/wa-gateway/
 !/wa-api/
 !/wa-ui/
