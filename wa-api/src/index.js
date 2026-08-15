@@ -1,0 +1,385 @@
+// ============================================================
+// wa-api — pintu masuk HTTP tetap untuk semua aplikasi internal.
+//
+// Tujuan: menambah aplikasi baru cukup dengan membuat token di panel, lalu
+// aplikasi memanggil satu URL yang sama. Tidak perlu bridge baru, port baru,
+// entri ACL baru, atau menjalankan ulang gateway.
+//
+// Caranya: SELURUH klien berbagi satu identitas di gateway (APP_NAME=api).
+// Gateway cukup mengenal satu app; wa-api yang memilah klien mana pemilik
+// sebuah nomor, dan ke webhook mana pesan masuk diteruskan.
+//
+//   Aplikasi mana pun  --HTTP /send-->  wa-api  --MQTT wa/outbound/api-->  gateway
+//   Aplikasi mana pun  <--webhook-----  wa-api  <--MQTT wa/inbound/api---  gateway
+//
+// Batasan yang diwarisi dari gateway (tidak bisa dilewati dari sini):
+//   - Penerima HARUS pernah mengirim pesan ke nomor gateway minimal sekali.
+//     Kalau belum, pengiriman ditolak dengan alasan `no_inbound_history`.
+//   - Batas per nomor per menit, jeda acak antar pesan, dan batas harian.
+// ============================================================
+require('dotenv').config({ override: true });
+const http = require('http');
+const crypto = require('crypto');
+const mqtt = require('mqtt');
+const pino = require('pino');
+const { createStore, normalisasiNomor } = require('./store');
+
+const log = pino({
+  level: process.env.LOG_LEVEL || 'info',
+  transport: process.stdout.isTTY
+    ? { target: 'pino-pretty', options: { translateTime: 'SYS:HH:MM:ss' } }
+    : undefined
+});
+
+function required(name) {
+  const v = process.env[name];
+  if (v === undefined || v.trim() === '') {
+    log.error(`Variabel .env wajib belum diisi: ${name}`);
+    process.exit(1);
+  }
+  return v.trim();
+}
+const intEnv = (n, d) => {
+  const v = parseInt(process.env[n] || '', 10);
+  return Number.isFinite(v) ? v : d;
+};
+
+const CFG = {
+  mqttUrl: required('MQTT_URL'),
+  mqttUser: required('MQTT_USERNAME'),
+  mqttPass: required('MQTT_PASSWORD'),
+  appName: process.env.APP_NAME || 'api',
+  host: process.env.HTTP_BIND_HOST || '127.0.0.1',
+  port: intEnv('HTTP_PORT', 8093),
+  clientsFile: required('CLIENTS_FILE'),
+  ackTimeout: intEnv('ACK_TIMEOUT_MS', 20000),
+  webhookTimeout: intEnv('WEBHOOK_TIMEOUT_MS', 15000),
+  routeCheckTimeout: intEnv('ROUTE_CHECK_TIMEOUT_MS', 2500)
+};
+
+if (CFG.host === '0.0.0.0') {
+  log.error('HTTP_BIND_HOST=0.0.0.0 tidak diizinkan. Pakai IP Tailscale X200MA.');
+  process.exit(1);
+}
+
+const T = {
+  routeQuery: `wa/route/query/${CFG.appName}`,
+  routeReply: `wa/route/reply/${CFG.appName}`,
+  inbound: `wa/inbound/${CFG.appName}`,
+  outbound: `wa/outbound/${CFG.appName}`,
+  outboundAck: `wa/outbound/${CFG.appName}/ack`,
+  gatewayStatus: 'wa/gateway/status'
+};
+
+const store = createStore(CFG.clientsFile, log);
+
+// ---------- MQTT ----------
+const client = mqtt.connect(CFG.mqttUrl, {
+  clientId: `wa-api-${process.pid}-${Math.random().toString(16).slice(2, 8)}`,
+  username: CFG.mqttUser,
+  password: CFG.mqttPass,
+  reconnectPeriod: 5000
+});
+
+let gatewayOnline = null;
+
+/**
+ * Langganan topik.
+ *
+ * Topik dasar (`wa/outbound/api` + ack) dipakai SEMUA klien untuk mengirim —
+ * termasuk klien notifikasi-saja, yang di gateway didaftarkan sebagai app
+ * tersembunyi sehingga tidak muncul di menu pilihan pengguna.
+ *
+ * Klien ber-webhook punya topik sendiri (`wa/inbound/api/<id>`), karena di
+ * gateway mereka terdaftar sebagai app terpisah dengan nama asli — itulah yang
+ * membuat menu menampilkan "Presensi Sekolah", bukan "api".
+ */
+let langgananKlien = new Set();
+
+function topikKlien(id) {
+  return [`wa/route/query/${CFG.appName}/${id}`, `wa/inbound/${CFG.appName}/${id}`];
+}
+
+function segarkanLangganan() {
+  if (!client.connected) return;
+  const perlu = new Set();
+  for (const c of store.aktif()) {
+    if (c.webhook_url) for (const t of topikKlien(c.id)) perlu.add(t);
+  }
+  for (const t of perlu) {
+    if (!langgananKlien.has(t)) {
+      client.subscribe(t, { qos: 1 }, (err) => {
+        if (err) log.error({ topic: t, err: err.message }, 'Gagal subscribe topik klien');
+        else log.info({ topic: t }, 'Berlangganan topik klien');
+      });
+    }
+  }
+  for (const t of langgananKlien) {
+    if (!perlu.has(t)) client.unsubscribe(t, () => log.info({ topic: t }, 'Berhenti berlangganan'));
+  }
+  langgananKlien = perlu;
+}
+
+client.on('connect', () => {
+  log.info('MQTT terhubung');
+  langgananKlien = new Set(); // koneksi baru: langganan lama tidak berlaku lagi
+  client.subscribe([T.routeQuery, T.inbound, T.outboundAck, T.gatewayStatus], { qos: 1 }, (err) => {
+    if (err) log.error({ err: err.message }, 'Gagal subscribe');
+    else segarkanLangganan();
+  });
+});
+
+// Panel menyunting clients.json; periksa berkala agar klien baru langsung aktif.
+setInterval(() => { try { segarkanLangganan(); } catch { /* abaikan */ } }, 15000);
+client.on('error', (err) => log.error({ err: err.message }, 'MQTT error'));
+client.on('offline', () => log.warn('MQTT offline — reconnect...'));
+
+const pendingAcks = new Map();
+
+client.on('message', (topic, buf) => {
+  let p;
+  try { p = JSON.parse(buf.toString('utf8')); } catch { return; }
+  // Topik per-klien: wa/route/query/api/<id> dan wa/inbound/api/<id>
+  const mQuery = topic.match(new RegExp(`^wa/route/query/${CFG.appName}/(.+)$`));
+  if (mQuery) return handleRouteQueryKlien(mQuery[1], p);
+  const mIn = topic.match(new RegExp(`^wa/inbound/${CFG.appName}/(.+)$`));
+  if (mIn) return handleInbound(p, mIn[1]);
+
+  if (topic === T.routeQuery) return handleRouteQuery(p);
+  if (topic === T.inbound) return handleInbound(p);
+  if (topic === T.outboundAck) return handleAck(p);
+  if (topic === T.gatewayStatus) {
+    gatewayOnline = p.status === 'online';
+    if (!gatewayOnline && !p.heartbeat) log.warn({ status: p.status }, 'Status gateway berubah');
+  }
+});
+
+// ---------- Route query: nomor ini milik salah satu klien? ----------
+async function handleRouteQuery(p) {
+  const reply = (isUser) =>
+    client.publish(T.routeReply, JSON.stringify({ request_id: p.request_id, is_user: isUser }), { qos: 1 });
+
+  if (!p.phone_number) return reply(false);
+
+  // 1. Daftar nomor tetap — dijawab seketika, tanpa panggilan jaringan.
+  if (store.cariDenganNomor(p.phone_number)) {
+    log.debug({ phone: p.phone_number }, 'Route query: cocok daftar nomor');
+    return reply(true);
+  }
+
+  // 2. Klien yang punya route_check_url sendiri (untuk basis pengguna besar).
+  const kandidat = store.aktif().filter((c) => c.route_check_url);
+  for (const c of kandidat) {
+    try {
+      const res = await fetch(c.route_check_url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(c.webhook_token ? { Authorization: `Bearer ${c.webhook_token}` } : {})
+        },
+        body: JSON.stringify({ phone_number: p.phone_number }),
+        signal: AbortSignal.timeout(CFG.routeCheckTimeout)
+      });
+      const j = await res.json().catch(() => null);
+      if (j && j.is_user === true) {
+        log.info({ phone: p.phone_number, klien: c.id }, 'Route query: cocok route_check');
+        return reply(true);
+      }
+    } catch (err) {
+      log.warn({ klien: c.id, err: err.message }, 'route_check klien gagal');
+    }
+  }
+  reply(false);
+}
+
+/** Route query untuk satu klien tertentu — hanya nomor milik klien itu. */
+async function handleRouteQueryKlien(id, p) {
+  const balas = (isUser) =>
+    client.publish(`wa/route/reply/${CFG.appName}/${id}`,
+      JSON.stringify({ request_id: p.request_id, is_user: isUser }), { qos: 1 });
+
+  const c = store.aktif().find((x) => x.id === id);
+  if (!c || !p.phone_number) return balas(false);
+
+  const n = normalisasiNomor(p.phone_number);
+  if ((c.numbers || []).some((x) => normalisasiNomor(x) === n)) return balas(true);
+
+  if (c.route_check_url) {
+    try {
+      const res = await fetch(c.route_check_url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(c.webhook_token ? { Authorization: `Bearer ${c.webhook_token}` } : {})
+        },
+        body: JSON.stringify({ phone_number: p.phone_number }),
+        signal: AbortSignal.timeout(CFG.routeCheckTimeout)
+      });
+      const j = await res.json().catch(() => null);
+      return balas(!!(j && j.is_user === true));
+    } catch (err) {
+      log.warn({ klien: id, err: err.message }, 'route_check klien gagal');
+    }
+  }
+  balas(false);
+}
+
+// ---------- Inbound: teruskan ke webhook klien pemilik nomor ----------
+async function handleInbound(msg, klienId) {
+  const klien = klienId
+    ? store.aktif().find((c) => c.id === klienId)
+    : (msg.phone_number ? store.cariDenganNomor(msg.phone_number) : null);
+  if (!klien) {
+    log.warn({ phone: msg.phone_number }, 'Inbound tanpa klien pemilik — diabaikan');
+    return;
+  }
+  if (!klien.webhook_url) {
+    log.warn({ klien: klien.id }, 'Klien belum punya webhook_url — pesan masuk tidak diteruskan');
+    return;
+  }
+
+  const payload = {
+    from: msg.from,                 // LID — kirim balik apa adanya bila ingin membalas
+    phone_number: msg.phone_number, // nomor bersih 62xxx
+    name: msg.push_name || null,
+    message: msg.text,
+    message_id: msg.message_id,
+    timestamp: msg.timestamp
+  };
+
+  try {
+    const res = await fetch(klien.webhook_url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(klien.webhook_token ? { Authorization: `Bearer ${klien.webhook_token}` } : {})
+      },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(CFG.webhookTimeout)
+    });
+    log.info({ klien: klien.id, phone: msg.phone_number, httpStatus: res.status }, 'Inbound diteruskan ke webhook');
+  } catch (err) {
+    log.error({ klien: klien.id, err: err.message }, 'Gagal meneruskan ke webhook');
+  }
+}
+
+// ---------- Outbound ----------
+function handleAck(p) {
+  if (!p || !p.request_id) return;
+  const w = pendingAcks.get(p.request_id);
+  if (!w) return;
+  pendingAcks.delete(p.request_id);
+  clearTimeout(w.timer);
+  w.resolve(p);
+}
+
+function kirimLewatGateway(target, message) {
+  return new Promise((resolve) => {
+    const requestId = `api-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
+    const timer = setTimeout(() => {
+      pendingAcks.delete(requestId);
+      // Tidak ada ack dalam batas waktu: kemungkinan tertahan antrean gateway
+      // (jeda acak + rate limit). Dilaporkan sebagai `queued`, BUKAN gagal,
+      // supaya aplikasi tidak mengirim ulang dan pengguna menerima pesan ganda.
+      resolve({ request_id: requestId, status: 'queued', reason: 'ack_timeout' });
+    }, CFG.ackTimeout);
+    pendingAcks.set(requestId, { resolve, timer });
+
+    client.publish(T.outbound, JSON.stringify({
+      to: String(target), text: String(message), request_id: requestId
+    }), { qos: 1 });
+  });
+}
+
+// ---------- HTTP ----------
+function readBody(req, limit = 256 * 1024) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks = [];
+    req.on('data', (c) => {
+      size += c.length;
+      if (size > limit) { reject(new Error('body too large')); req.destroy(); return; }
+      chunks.push(c);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    req.on('error', reject);
+  });
+}
+
+function bearer(req) {
+  const h = req.headers['authorization'] || '';
+  return h.startsWith('Bearer ') ? h.slice(7).trim() : '';
+}
+
+const server = http.createServer(async (req, res) => {
+  const jawab = (code, obj) => {
+    res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+    res.end(JSON.stringify(obj));
+  };
+
+  try {
+    if (req.method === 'GET' && req.url === '/health') {
+      return jawab(200, {
+        ok: true, mqtt: client.connected, gateway_online: gatewayOnline,
+        clients: store.aktif().length
+      });
+    }
+
+    if (req.method === 'POST' && req.url === '/send') {
+      const klien = store.cariDenganToken(bearer(req));
+      if (!klien) {
+        log.warn({ ip: req.socket.remoteAddress }, '/send: token tidak dikenal');
+        return jawab(401, { ok: false, error: 'unauthorized', message: 'Token tidak dikenal atau klien dinonaktifkan' });
+      }
+
+      let body;
+      try { body = JSON.parse(await readBody(req)); }
+      catch { return jawab(400, { ok: false, error: 'invalid_json' }); }
+
+      const target = normalisasiNomor(body.target);
+      const message = String(body.message ?? '').trim();
+      if (!target) return jawab(400, { ok: false, error: 'target_kosong', message: 'Isi "target" dengan nomor format 62xxx' });
+      if (!message) return jawab(400, { ok: false, error: 'message_kosong' });
+      if (message.length > 4000) return jawab(400, { ok: false, error: 'message_terlalu_panjang', message: 'Maksimal 4000 karakter' });
+
+      const ack = await kirimLewatGateway(target, message);
+      const terkirim = ack.status === 'sent' || ack.status === 'queued';
+
+      if (!terkirim) {
+        // Terjemahkan alasan teknis gateway menjadi keterangan yang bisa
+        // ditindaklanjuti — ini kegagalan yang paling sering membingungkan.
+        const penjelasan = {
+          no_inbound_history:
+            'Nomor tujuan belum pernah mengirim pesan ke bot. Minta pemilik nomor mengirim satu pesan apa pun ke nomor bot, lalu coba lagi.',
+          rate_limited: 'Terlalu banyak pesan ke nomor ini dalam semenit terakhir. Coba lagi sebentar.',
+          warmup_daily_limit: 'Batas kirim harian gateway sudah tercapai.'
+        }[ack.reason] || null;
+
+        log.warn({ klien: klien.id, target, reason: ack.reason }, '/send ditolak');
+        return jawab(422, {
+          ok: false, error: ack.reason || 'gagal',
+          message: penjelasan, request_id: ack.request_id
+        });
+      }
+
+      log.info({ klien: klien.id, target, status: ack.status }, '/send selesai');
+      return jawab(200, { ok: true, status: ack.status, request_id: ack.request_id });
+    }
+
+    jawab(404, { ok: false, error: 'not_found' });
+  } catch (err) {
+    log.error({ err: err.message, url: req.url }, 'Kesalahan saat memproses permintaan');
+    jawab(500, { ok: false, error: 'internal' });
+  }
+});
+
+server.listen(CFG.port, CFG.host, () => {
+  log.info({ url: `http://${CFG.host}:${CFG.port}`, app: CFG.appName },
+    'wa-api siap — hanya lewat Tailscale');
+});
+
+process.on('SIGINT', () => {
+  log.info('Shutdown...');
+  server.close();
+  client.end(false, {}, () => process.exit(0));
+});

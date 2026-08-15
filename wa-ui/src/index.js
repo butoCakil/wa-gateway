@@ -1,0 +1,487 @@
+// ============================================================
+// wa-ui — Panel operator WA Gateway
+//
+// Prinsip keamanan (session WhatsApp terlalu berharga untuk diumbar):
+//  - Bind HANYA ke IP Tailscale, bukan 0.0.0.0. Tidak ada pintu dari internet.
+//  - Kata sandi + cookie sesi bertanda tangan HMAC (httpOnly, SameSite=Strict).
+//  - Database gateway dibuka READ-ONLY. Panel tidak pernah mengubah data operasional.
+//  - TIDAK ADA fitur "kirim pesan manual" — itu akan mengubah gateway dari sistem
+//    transaksional menjadi alat siaran, menabrak aturan anti-blokir.
+//  - Tulis terbatas pada dua hal: jalankan ulang proses, dan ubah batas kirim harian.
+// ============================================================
+// override: true membuat .env selalu menang atas environment yang diwariskan PM2.
+// Tanpa ini, nilai basi di environment PM2 diam-diam mengalahkan .env (insiden 12 Agu 2026).
+require('dotenv').config({ override: true });
+const http = require('http');
+const crypto = require('crypto');
+const { URL } = require('url');
+const mqtt = require('mqtt');
+const pino = require('pino');
+const QRCode = require('qrcode');
+
+const state = require('./state');
+const db = require('./db');
+const ops = require('./ops');
+const pages = require('./pages');
+const { loginPage } = require('./view');
+
+const log = pino({
+  level: process.env.LOG_LEVEL || 'info',
+  transport: process.stdout.isTTY
+    ? { target: 'pino-pretty', options: { translateTime: 'SYS:HH:MM:ss' } }
+    : undefined
+});
+
+function required(name) {
+  const v = process.env[name];
+  if (v === undefined || v.trim() === '') {
+    log.error(`Variabel .env wajib belum diisi: ${name}`);
+    process.exit(1);
+  }
+  return v.trim();
+}
+
+const CFG = {
+  password: required('UI_PASSWORD'),
+  secret: required('UI_SESSION_SECRET'),
+  host: process.env.UI_BIND_HOST || '127.0.0.1',
+  port: parseInt(process.env.UI_PORT || '8091', 10),
+  mqttUrl: required('MQTT_URL'),
+  mqttUser: required('MQTT_USERNAME'),
+  mqttPass: required('MQTT_PASSWORD'),
+  gatewayDb: required('GATEWAY_DB'),
+  gatewayEnv: required('GATEWAY_ENV'),
+  pm2Apps: (process.env.PM2_APPS || 'wa-gateway').split(',').map((s) => s.trim()).filter(Boolean),
+  // Integrasi API
+  clientsFile: (process.env.CLIENTS_FILE || '').trim(),
+  apiBase: (process.env.API_BASE_URL || 'http://100.73.93.74:8093').trim(),
+  botNumber: (process.env.BOT_NUMBER || '-').trim()
+};
+
+if (CFG.host === '0.0.0.0') {
+  log.error('UI_BIND_HOST=0.0.0.0 tidak diizinkan. Gunakan IP Tailscale agar panel tidak terbuka ke jaringan lain.');
+  process.exit(1);
+}
+
+// ---------- Database gateway (read-only) ----------
+try {
+  db.open(CFG.gatewayDb);
+  log.info({ path: CFG.gatewayDb }, 'Database gateway terbuka (baca-saja)');
+} catch (err) {
+  log.error({ err: err.message }, 'Gagal membuka database gateway');
+  process.exit(1);
+}
+
+// ---------- MQTT: status + QR ----------
+const client = mqtt.connect(CFG.mqttUrl, {
+  clientId: `wa-ui-${process.pid}-${Math.random().toString(16).slice(2, 8)}`,
+  username: CFG.mqttUser,
+  password: CFG.mqttPass,
+  reconnectPeriod: 10000
+});
+
+client.on('connect', () => {
+  log.info('MQTT terhubung');
+  client.subscribe(['wa/gateway/status', 'wa/gateway/qr'], { qos: 1 }, (err) => {
+    if (err) log.error({ err: err.message }, 'Gagal subscribe');
+  });
+});
+client.on('error', (err) => log.error({ err: err.message }, 'MQTT error'));
+
+client.on('message', (topic, buf) => {
+  let p;
+  try { p = JSON.parse(buf.toString('utf8')); } catch { return; }
+  if (topic === 'wa/gateway/status') {
+    state.record(p.status, p.reason);
+    if (p.status === 'online') state.setQr(null); // QR tidak relevan lagi
+  } else if (topic === 'wa/gateway/qr') {
+    state.setQr(p.qr || null);
+  }
+});
+
+// ---------- Sesi ----------
+function sign(value) {
+  return crypto.createHmac('sha256', CFG.secret).update(value).digest('base64url');
+}
+function makeToken() {
+  const exp = Date.now() + 7 * 24 * 3600 * 1000;
+  const payload = `${exp}`;
+  return `${payload}.${sign(payload)}`;
+}
+function validToken(token) {
+  if (!token || !token.includes('.')) return false;
+  const [payload, sig] = token.split('.');
+  const expected = sign(payload);
+  if (sig.length !== expected.length) return false;
+  if (!crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expected))) return false;
+  return Date.now() < parseInt(payload, 10);
+}
+function cookies(req) {
+  const out = {};
+  (req.headers.cookie || '').split(';').forEach((c) => {
+    const i = c.indexOf('=');
+    if (i > 0) out[c.slice(0, i).trim()] = decodeURIComponent(c.slice(i + 1).trim());
+  });
+  return out;
+}
+
+// Perlambat percobaan kata sandi berulang
+let failCount = 0;
+let failUntil = 0;
+
+function readBody(req, limit = 16 * 1024) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks = [];
+    req.on('data', (c) => {
+      size += c.length;
+      if (size > limit) { reject(new Error('too large')); req.destroy(); return; }
+      chunks.push(c);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    req.on('error', reject);
+  });
+}
+const parseForm = (s) => Object.fromEntries(new URLSearchParams(s));
+
+// ---------- Server ----------
+const gatewayLabel = 'X200MA';
+let flash = null;      // pesan hasil tindakan, ditampilkan sekali
+let lastToken = null;     // token acak dari halaman Aplikasi; ditampilkan sekali
+let lastApiToken = null;  // token klien API; ditampilkan sekali, hanya hash yang disimpan
+
+const server = http.createServer(async (req, res) => {
+  const url = new URL(req.url, `http://${req.headers.host || 'x'}`);
+  const p = url.pathname;
+
+  const html = (body, code = 200) => {
+    res.writeHead(code, {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+      'Referrer-Policy': 'no-referrer'
+    });
+    res.end(body);
+  };
+  const redirect = (to) => { res.writeHead(302, { Location: to }); res.end(); };
+
+  try {
+    // --- Masuk ---
+    if (p === '/login' && req.method === 'POST') {
+      if (Date.now() < failUntil) return html(loginPage('Terlalu banyak percobaan. Tunggu sebentar.'), 429);
+      const form = parseForm(await readBody(req));
+      const given = Buffer.from(String(form.password || ''));
+      const want = Buffer.from(CFG.password);
+      const ok = given.length === want.length && crypto.timingSafeEqual(given, want);
+      if (!ok) {
+        failCount += 1;
+        if (failCount >= 5) { failUntil = Date.now() + 60000; failCount = 0; }
+        log.warn({ ip: req.socket.remoteAddress }, 'Kata sandi panel salah');
+        return html(loginPage('Kata sandi salah.'), 401);
+      }
+      failCount = 0;
+      res.writeHead(302, {
+        Location: '/',
+        'Set-Cookie': `waui=${makeToken()}; HttpOnly; SameSite=Strict; Path=/; Max-Age=604800`
+      });
+      return res.end();
+    }
+    if (p === '/logout') {
+      res.writeHead(302, { Location: '/', 'Set-Cookie': 'waui=; HttpOnly; Path=/; Max-Age=0' });
+      return res.end();
+    }
+
+    // --- Semua halaman lain wajib login ---
+    if (!validToken(cookies(req).waui)) return html(loginPage(null), 200);
+
+    const current = state.getCurrent();
+    const pulse = state.getPulse();
+
+    if (p === '/' ) {
+      const procs = await ops.pm2List();
+      return html(pages.overview({
+        current, pulse, stats: db.stats(), procs,
+        dailyLimit: ops.readEnvValue(CFG.gatewayEnv, 'WARMUP_DAILY_LIMIT'),
+        perApp: db.perApp(), daily: db.dailyOut(), gatewayLabel
+      }));
+    }
+
+    if (p === '/messages') {
+      const f = url.searchParams.get('f') || 'all';
+      return html(pages.messages({
+        rows: db.messages(150, f) || [], filter: f,
+        fails: db.failureBreakdown(), gatewayLabel
+      }));
+    }
+
+    if (p === '/contacts') {
+      return html(pages.contacts({ rows: db.contacts(150) || [], gatewayLabel }));
+    }
+
+    if (p === '/pairing') {
+      const { qr, qrAt } = state.getQr();
+      let svg = null;
+      if (qr) {
+        try {
+          svg = await QRCode.toString(qr, { type: 'svg', margin: 0, width: 260 });
+        } catch (err) {
+          log.error({ err: err.message }, 'Gagal membuat gambar QR');
+        }
+      }
+      return html(pages.pairing({ current, qrSvg: svg, qrAt, gatewayLabel }));
+    }
+
+    if (p === '/apps' && req.method === 'GET') {
+      const f = flash; flash = null;
+      const t = lastToken; lastToken = null; // tampil sekali saja
+      return html(pages.apps({ apps: ops.readApps(CFG.gatewayEnv), flash: f, newToken: t, gatewayLabel }));
+    }
+
+    if (p === '/apps/add' && req.method === 'POST') {
+      const form = parseForm(await readBody(req));
+      const nama = String(form.name || '').trim().toLowerCase();
+      const label = String(form.label || '').trim();
+      const daftar = ops.readApps(CFG.gatewayEnv);
+      if (daftar.some((a) => a.name === nama)) {
+        flash = { ok: false, msg: `Aplikasi "${nama}" sudah terdaftar` };
+      } else {
+        daftar.push({ name: nama, label: label || nama });
+        const r = ops.writeApps(CFG.gatewayEnv, daftar);
+        if (r.ok) r.msg = `Aplikasi "${nama}" ditambahkan — jalankan ulang gateway agar berlaku.`;
+        log.warn({ nama, ok: r.ok }, 'Tambah aplikasi dari panel');
+        flash = r;
+      }
+      return redirect('/apps');
+    }
+
+    if (p === '/apps/remove' && req.method === 'POST') {
+      const form = parseForm(await readBody(req));
+      const nama = String(form.name || '').trim();
+      const sisa = ops.readApps(CFG.gatewayEnv).filter((a) => a.name !== nama);
+      const r = ops.writeApps(CFG.gatewayEnv, sisa);
+      if (r.ok) r.msg = `Aplikasi "${nama}" dihapus — jalankan ulang gateway agar berlaku.`;
+      log.warn({ nama, ok: r.ok }, 'Hapus aplikasi dari panel');
+      flash = r;
+      return redirect('/apps');
+    }
+
+    if (p === '/apps/token' && req.method === 'POST') {
+      lastToken = ops.generateToken();
+      return redirect('/apps');
+    }
+
+    // Menyelaraskan daftar app gateway dengan klien API ber-webhook.
+    // Klien ber-webhook didaftarkan sebagai `api/<id>` dengan nama aslinya,
+    // supaya menu pilihan menampilkan "Presensi Sekolah", bukan "api".
+    // Klien notifikasi-saja TIDAK didaftarkan — mereka mengirim lewat app
+    // tersembunyi `api` dan tidak perlu muncul sebagai pilihan.
+    const sinkronGatewayApps = () => {
+      const klien = ops.bacaKlien(CFG.clientsFile);
+      const daftar = ops.readApps(CFG.gatewayEnv);
+      const bukanApi = daftar.filter((a) => a.name !== 'api' && !a.name.startsWith('api/'));
+      const baru = [
+        ...bukanApi,
+        { name: 'api', label: 'Notifikasi' }, // tersembunyi dari menu
+        ...klien.filter((c) => c.webhook_url && c.enabled !== false)
+                .map((c) => ({ name: `api/${c.id}`, label: c.label }))
+      ];
+      const hasil = ops.writeApps(CFG.gatewayEnv, baru);
+      // Jangan gagal diam-diam: kalau daftar app gateway tidak tersinkron,
+      // klien ber-webhook tidak akan pernah muncul di menu pilihan.
+      if (!hasil.ok) log.error({ msg: hasil.msg }, 'Gagal menyelaraskan daftar app gateway');
+      return hasil;
+    };
+
+    if (p === '/integrations' && req.method === 'GET') {
+      if (!CFG.clientsFile) {
+        return html(pages.integrations({
+          clients: [], flash: { ok: false, msg: 'CLIENTS_FILE belum diatur di .env panel' },
+          newToken: null, apiBase: CFG.apiBase, botNumber: CFG.botNumber, gatewayLabel
+        }));
+      }
+      const f = flash; flash = null;
+      const t = lastApiToken; lastApiToken = null; // tampil sekali saja
+      return html(pages.integrations({
+        clients: ops.bacaKlien(CFG.clientsFile), flash: f, newToken: t,
+        apiBase: CFG.apiBase, botNumber: CFG.botNumber, gatewayLabel
+      }));
+    }
+
+    if (p === '/integrations/add' && req.method === 'POST') {
+      const form = parseForm(await readBody(req));
+      const id = String(form.id || '').trim().toLowerCase();
+      const v = ops.validasiKlien({
+        id, label: form.label, numbers: form.numbers,
+        webhook_url: form.webhook_url, route_check_url: form.route_check_url
+      });
+      if (!v.ok) { flash = { ok: false, msg: v.msg }; return redirect('/integrations'); }
+
+      const daftar = ops.bacaKlien(CFG.clientsFile);
+      if (daftar.some((c) => c.id === id)) {
+        flash = { ok: false, msg: `Aplikasi "${id}" sudah ada` };
+        return redirect('/integrations');
+      }
+
+      const token = ops.newApiToken();
+      daftar.push({
+        id, label: String(form.label).trim(),
+        token_hash: ops.hashToken(token), token_prefix: ops.tokenPrefix(token),
+        webhook_url: String(form.webhook_url || '').trim() || null,
+        webhook_token: ops.newApiToken().slice(0, 32), // token yang dikirim bridge ke webhook
+        route_check_url: String(form.route_check_url || '').trim() || null,
+        numbers: v.numbers, enabled: true,
+        created_at: new Date().toISOString()
+      });
+
+      const r = ops.simpanKlien(CFG.clientsFile, daftar);
+      if (r.ok) {
+        lastApiToken = { label: String(form.label).trim(), token };
+        flash = {
+          ok: true,
+          msg: form.webhook_url
+            ? `Aplikasi "${id}" ditambahkan. Token di bawah — salin sekarang. Jalankan ulang gateway agar muncul di menu pilihan.`
+            : `Aplikasi "${id}" ditambahkan. Token di bawah — salin sekarang. Siap dipakai, tanpa perlu restart.`
+        };
+      } else {
+        flash = { ok: false, msg: r.msg };
+      }
+      sinkronGatewayApps();
+      log.warn({ id, ok: r.ok }, 'Tambah klien API dari panel');
+      return redirect('/integrations');
+    }
+
+    if (p === '/integrations/token' && req.method === 'POST') {
+      const form = parseForm(await readBody(req));
+      const id = String(form.id || '').trim();
+      const daftar = ops.bacaKlien(CFG.clientsFile);
+      const c = daftar.find((x) => x.id === id);
+      if (!c) { flash = { ok: false, msg: 'Aplikasi tidak ditemukan' }; return redirect('/integrations'); }
+
+      const token = ops.newApiToken();
+      c.token_hash = ops.hashToken(token);
+      c.token_prefix = ops.tokenPrefix(token);
+      const r = ops.simpanKlien(CFG.clientsFile, daftar);
+      if (r.ok) {
+        lastApiToken = { label: c.label, token };
+        flash = { ok: true, msg: `Token baru dibuat. Token LAMA sudah tidak berlaku — perbarui di aplikasi.` };
+      } else flash = { ok: false, msg: r.msg };
+      log.warn({ id, ok: r.ok }, 'Buat ulang token klien API');
+      return redirect('/integrations');
+    }
+
+    if (p === '/integrations/toggle' && req.method === 'POST') {
+      const form = parseForm(await readBody(req));
+      const daftar = ops.bacaKlien(CFG.clientsFile);
+      const c = daftar.find((x) => x.id === String(form.id || '').trim());
+      if (c) {
+        c.enabled = c.enabled === false;
+        const r = ops.simpanKlien(CFG.clientsFile, daftar);
+        flash = r.ok
+          ? { ok: true, msg: `${c.label} ${c.enabled ? 'diaktifkan' : 'dinonaktifkan'}` }
+          : { ok: false, msg: r.msg };
+        sinkronGatewayApps();
+        log.warn({ id: c.id, enabled: c.enabled }, 'Ubah status klien API');
+      }
+      return redirect('/integrations');
+    }
+
+    if (p === '/integrations/remove' && req.method === 'POST') {
+      const form = parseForm(await readBody(req));
+      const id = String(form.id || '').trim();
+      const sisa = ops.bacaKlien(CFG.clientsFile).filter((c) => c.id !== id);
+      const r = ops.simpanKlien(CFG.clientsFile, sisa);
+      flash = r.ok ? { ok: true, msg: `Aplikasi "${id}" dihapus` } : { ok: false, msg: r.msg };
+      sinkronGatewayApps();
+      log.warn({ id, ok: r.ok }, 'Hapus klien API');
+      return redirect('/integrations');
+    }
+
+    if (p === '/settings' && req.method === 'GET') {
+      const f = flash; flash = null;
+      return html(pages.settings({
+        values: ops.readEnvAll(CFG.gatewayEnv), editable: ops.EDITABLE, flash: f, gatewayLabel
+      }));
+    }
+
+    if (p === '/settings' && req.method === 'POST') {
+      const form = parseForm(await readBody(req));
+      const sekarang = ops.readEnvAll(CFG.gatewayEnv);
+      const ubah = {};
+      let galat = null;
+
+      for (const key of Object.keys(ops.EDITABLE)) {
+        if (!(key in form)) continue;
+        const v = ops.validateValue(key, form[key]);
+        if (!v.ok) { galat = v.msg; break; }
+        if (v.value !== String(sekarang[key] ?? '')) ubah[key] = v.value;
+      }
+
+      // Pemeriksaan antar-nilai: jeda minimum tidak boleh melebihi maksimum,
+      // karena itu menghasilkan rentang acak negatif.
+      if (!galat) {
+        const min = parseInt(ubah.SEND_DELAY_MIN_MS ?? sekarang.SEND_DELAY_MIN_MS ?? '0', 10);
+        const max = parseInt(ubah.SEND_DELAY_MAX_MS ?? sekarang.SEND_DELAY_MAX_MS ?? '0', 10);
+        if (min > max) galat = 'Jeda minimum tidak boleh lebih besar daripada jeda maksimum';
+      }
+
+      if (galat) {
+        flash = { ok: false, msg: galat };
+      } else if (!Object.keys(ubah).length) {
+        flash = { ok: true, msg: 'Tidak ada perubahan' };
+      } else {
+        const r = ops.writeEnvValues(CFG.gatewayEnv, ubah);
+        if (r.ok) r.msg += ' — jalankan ulang gateway agar berlaku.';
+        log.warn({ keys: Object.keys(ubah), ok: r.ok }, 'Ubah pengaturan dari panel');
+        flash = r;
+      }
+      return redirect('/settings');
+    }
+
+    if (p === '/control' && req.method === 'GET') {
+      const procs = await ops.pm2List();
+      const f = flash; flash = null;
+      return html(pages.control({
+        procs, dailyLimit: ops.readEnvValue(CFG.gatewayEnv, 'WARMUP_DAILY_LIMIT'),
+        allowed: CFG.pm2Apps, flash: f, gatewayLabel
+      }));
+    }
+
+    if (p === '/control/restart' && req.method === 'POST') {
+      const form = parseForm(await readBody(req));
+      const r = await ops.pm2Restart(String(form.name || ''), CFG.pm2Apps);
+      log.warn({ name: form.name, ok: r.ok }, 'Jalankan ulang dari panel');
+      flash = r;
+      return redirect('/control');
+    }
+
+    if (p === '/control/limit' && req.method === 'POST') {
+      const form = parseForm(await readBody(req));
+      const r = ops.writeDailyLimit(CFG.gatewayEnv, form.limit);
+      if (r.ok) r.msg += ' — jalankan ulang gateway agar berlaku.';
+      log.warn({ limit: form.limit, ok: r.ok }, 'Ubah batas harian dari panel');
+      flash = r;
+      return redirect('/control');
+    }
+
+    // --- Data mentah untuk pemantauan luar (butuh login) ---
+    if (p === '/api/status') {
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      return res.end(JSON.stringify({ current, stats: db.stats(), mqtt: client.connected }));
+    }
+
+    return html('<p style="font-family:system-ui;padding:40px">Halaman tidak ada. <a href="/">Kembali ke ringkasan</a>.</p>', 404);
+  } catch (err) {
+    log.error({ err: err.message, path: p }, 'Kesalahan saat memproses permintaan');
+    return html('<p style="font-family:system-ui;padding:40px">Terjadi kesalahan saat memuat halaman. Cek log <code>wa-ui</code>.</p>', 500);
+  }
+});
+
+server.listen(CFG.port, CFG.host, () => {
+  log.info({ url: `http://${CFG.host}:${CFG.port}` }, 'Panel siap — hanya lewat Tailscale');
+});
+
+process.on('SIGINT', () => {
+  log.info('Shutdown...');
+  server.close();
+  client.end(false, {}, () => process.exit(0));
+});

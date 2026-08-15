@@ -1,0 +1,41 @@
+-- Skema sesuai desain bagian 6, dengan penyesuaian LID (temuan Agu 2026):
+--   kolom `phone_number` di kedua tabel berisi IDENTIFIER TEKNIS (LID/JID),
+--   sedangkan nomor telepon asli disimpan terpisah di kolom `real_phone`
+--   karena WhatsApp kini menyembunyikan nomor di balik LID.
+
+CREATE TABLE IF NOT EXISTS sessions (
+  phone_number TEXT PRIMARY KEY,          -- LID/JID (identifier teknis)
+  active_app   TEXT,
+  last_activity_at DATETIME,
+  created_at   DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS rate_limits (
+  phone_number TEXT PRIMARY KEY,          -- LID/JID (identifier teknis)
+  message_count_window INTEGER DEFAULT 0,
+  window_started_at DATETIME
+);
+
+CREATE TABLE IF NOT EXISTS message_log (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  direction TEXT CHECK(direction IN ('inbound','outbound')),
+  phone_number TEXT,                      -- LID/JID (identifier teknis)
+  app_name TEXT,
+  status TEXT,
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+
+-- Pemetaan LID <-> nomor telepon asli, diisi setiap kali senderPn tersedia.
+-- Berguna untuk audit dan untuk memulihkan nomor kalau WhatsApp berhenti
+-- mengirim senderPn di kemudian hari (data lama tetap tersimpan).
+CREATE TABLE IF NOT EXISTS identity_map (
+  lid          TEXT PRIMARY KEY,
+  real_phone   TEXT,
+  push_name    TEXT,
+  first_seen_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+  last_seen_at  DATETIME
+);
+
+CREATE INDEX IF NOT EXISTS idx_message_log_phone_dir ON message_log(phone_number, direction);
+CREATE INDEX IF NOT EXISTS idx_message_log_created ON message_log(created_at);
+CREATE INDEX IF NOT EXISTS idx_identity_map_phone ON identity_map(real_phone);

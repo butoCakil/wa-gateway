@@ -1,0 +1,62 @@
+# ============================================================
+# .gitignore — repositori WA Gateway
+#
+# Repositori ini berakar di /home/ben, yang berisi banyak berkas pribadi.
+# Karena itu strateginya: ABAIKAN SEGALANYA lebih dulu, lalu izinkan hanya
+# folder proyek. Dengan begitu berkas baru di home TIDAK akan pernah ikut
+# ter-commit secara tidak sengaja.
+# ============================================================
+
+# --- 1. Abaikan seluruh isi home ---
+/*
+
+# --- 2. Izinkan hanya berkas & folder proyek ---
+!/.gitignore
+!/README.md
+!/wa-gateway/
+!/wa-api/
+!/wa-ui/
+!/wa-watchdog/
+!/kitacatat-bridge/
+!/elearning-bridge/
+
+# ============================================================
+# Di dalam folder proyek — jangan pernah ikut ter-commit
+# ============================================================
+
+# --- Rahasia ---
+# .env memuat password MQTT, token, dan kredensial lain.
+# Perhatikan .env.example TETAP disertakan (pola di bawah tidak cocok dengannya).
+.env
+.env.local
+
+# Session WhatsApp. Siapa pun yang memilikinya bisa mengirim pesan sebagai
+# nomor Anda. INI YANG PALING KRITIS.
+auth_session/
+
+# Daftar klien API: memuat hash token dan webhook token.
+clients.json
+
+# --- Data operasional ---
+data/
+*.db
+*.db-wal
+*.db-shm
+state.json
+pulse.json
+
+# --- Cadangan otomatis (dibuat panel & saat menyunting) ---
+*.bak-*
+*.backup-*
+.env.tmp-*
+
+# --- Dependensi & log ---
+node_modules/
+*.log
+npm-debug.log*
+
+# --- Berkas sistem ---
+.DS_Store
+Thumbs.db
+*.swp
+*~
