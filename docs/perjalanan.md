@@ -12,6 +12,7 @@ biasanya punya alasan yang sudah terlupakan.
 | 11 Agu 2026 | AdaptLearn PRE live; watchdog + panel operator |
 | 12 Agu 2026 | **Tiga insiden produksi** dalam satu hari |
 | 15 Agu 2026 | wa-api + halaman Integrasi; nama aplikasi asli di menu; repositori Git |
+| 17–18 Agu 2026 | **Semua aplikasi disamaratakan** — kitaCatat & AdaptLearn pindah ke wa-api, dua bridge khusus dipensiunkan |
 
 ---
 
@@ -101,6 +102,43 @@ sebagai langkah kelima, dan restart sebagai langkah terakhir.
 
 ---
 
+## Migrasi menyamaratakan aplikasi (17–18 Agu 2026)
+
+**Tujuan:** menghapus perlakuan istimewa. kitaCatat dan AdaptLearn punya bridge sendiri,
+sementara aplikasi lain cukup token dari panel. Setelah migrasi, semuanya sama.
+
+**Yang perlu diluruskan di awal:** anggapan bahwa "gateway menganak-emaskan aplikasi
+tertentu" ternyata tidak tepat — verifikasi menunjukkan **gateway inti sudah netral**,
+tidak ada nama aplikasi di-hardcode di routing, rate limit, atau antrian kirim. Yang
+istimewa adalah **lapisan bridge**, bukan gatewaynya.
+
+**Klaim yang juga perlu dikoreksi:** harapan bahwa migrasi membuat aplikasi "bebas pindah
+ke gateway WA manapun". Justru sebaliknya — bridge lama sengaja **meniru format Fonnte**,
+sehingga kitaCatat sudah portabel ke layanan mana pun yang kompatibel Fonnte. Pindah ke
+format wa-api akan mengikat aplikasi pada kontrak buatan sendiri. Karena itu dipilih
+jalan tengah: `payload_format: fonnte_like`, sehingga **nol baris kode PHP diubah** dan
+portabilitas tetap terjaga.
+
+**Urutan yang dipilih:** kitaCatat dulu, bukan AdaptLearn — meski AdaptLearn kodenya
+lebih sederhana. Alasannya bukan teknis: AdaptLearn dipakai siswa nyata, kitaCatat hanya
+dua pengguna. Kalau ada yang meleset, dampaknya jauh lebih murah.
+
+**Empat masalah yang muncul dan solusinya** — semuanya kini ada di
+[`operasional.md`](operasional.md) sebagai Jebakan 4–7:
+
+| Masalah | Inti persoalan |
+|---|---|
+| Balasan hilang, log 200 semua | `WEBHOOK_TIMEOUT_MS` lebih kecil dari `ACK_TIMEOUT_MS` — jendela tunggu bersarang |
+| kitaCatat tidak bisa kirim sama sekali | Shared hosting tidak bisa menjangkau IP Tailscale — perlu Cloudflare Tunnel |
+| Token salah tiga kali berturut-turut | Semua dari salin-tempel manual, bukan dari sumber terverifikasi |
+| Bot AI "tidak tersedia" | Model Groq dihapus dari katalog — kedua kalinya dalam 10 hari |
+
+**Yang berjalan lancar:** rollback. Ketika outbound kitaCatat sempat putus, mengembalikan
+`wa_gateway_send_url` ke bridge lama memulihkan layanan dalam hitungan menit — karena
+bridge sengaja dibiarkan hidup, tidak dihapus di awal.
+
+---
+
 ## Kejadian kecil yang memakan waktu
 
 **Token base64 di query string.** `+` dibaca sebagai spasi oleh PHP → selalu 401. Diganti
@@ -120,6 +158,17 @@ menuliskan nilai kosong tanpa peringatan, wa-api gagal start berulang sampai men
 **`.env` tanpa baris baru di akhir.** Panel menulis tanpa newline penutup, sehingga
 `echo 'MENU_HIDDEN_APPS=api' >> .env` menempel jadi
 `MENU_TTL_MINUTES=10MENU_HIDDEN_APPS=api`. Keduanya tidak terbaca.
+
+**`REGISTERED_APPS` ditulis ulang tanpa `APP_LABELS_JSON`.** `sed` yang mengganti daftar
+app melewatkan berkas label, sehingga menu menampilkan `kitacatat` (huruf kecil, nama
+teknis) alih-alih `kitaCatat`. Kosmetik, tapi menunjukkan dua nilai itu harus selalu
+diubah bersama — karena itu skrip sinkronisasi memakai `ops.writeApps()` yang mengurus
+keduanya sekaligus.
+
+**Watchdog memberi alert palsu setelah proses dihapus.** `PM2_APPS` masih memuat nama
+bridge yang sudah dipensiunkan, sehingga watchdog melapor "proses tidak ditemukan".
+Setiap kali menambah atau menghapus proses PM2, `PM2_APPS` di `~/wa-watchdog/.env` harus
+ikut diperbarui.
 
 **Bug notifikasi pulih di watchdog.** `recovered()` menghapus state **sebelum** mengirim
 dan tanpa memeriksa keberhasilan. Saat jaringan gagal sesaat, state hilang dan notifikasi

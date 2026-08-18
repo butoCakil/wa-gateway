@@ -1,6 +1,6 @@
 # Status & Roadmap
 
-Diperbarui: 15 Agustus 2026
+Diperbarui: 18 Agustus 2026
 
 ## Yang sudah berjalan
 
@@ -12,8 +12,11 @@ Diperbarui: 15 Agustus 2026
 | 3b | Integrasi AdaptLearn PRE (VPS, Tailscale + HTTPS) | ✅ live 11 Agu |
 | 4 | Watchdog 5 lapis, panel operator, ketahanan reboot | ✅ |
 | 5 | wa-api + halaman Integrasi, nama aplikasi asli di menu | ✅ 15 Agu |
+| 6 | **Menyamaratakan semua aplikasi** — kitaCatat & AdaptLearn pindah ke wa-api | ✅ 18 Agu |
 
-**Enam proses PM2**, semuanya auto-start saat boot dan terbukti lulus uji reboot penuh.
+**Empat proses PM2** (`wa-gateway`, `wa-api`, `wa-ui`, `wa-watchdog`), semuanya auto-start
+saat boot. Dua bridge khusus sudah dipensiunkan — foldernya masih di disk sebagai jalur
+rollback, tapi tidak dijalankan.
 
 Volume nyata (7 hari pertama): puncak **59 pesan keluar/hari** dengan dua pengguna uji.
 Batas 500/hari masih sangat lapang.
@@ -54,36 +57,15 @@ mengira sistemnya rusak.
 
 ## Rencana pengembangan
 
-### Menyamaratakan perlakuan semua aplikasi
+### Fitur "Ubah" klien di panel Integrasi
 
-kitaCatat dan AdaptLearn saat ini "istimewa": punya bridge sendiri, terdaftar langsung di
-`REGISTERED_APPS`, dan dikelola terpisah dari klien API.
+Saat ini klien API hanya bisa **ditambah, dihapus, dinonaktifkan, atau dibuatkan token
+baru** — tidak ada cara menyunting URL atau nomor tanpa menghapus dan membuat ulang.
+Selama migrasi 18 Agu, itu memaksa hapus-buat-ulang berkali-kali dan menjadi sumber
+kesalahan salin-tempel.
 
-Idealnya semua aplikasi diperlakukan sama — satu registri, satu cara mendaftar, satu
-tempat pengaturan.
-
-Fondasinya sudah ada: pola `api/<id>` membuktikan gateway bisa menangani app bersarang
-tanpa perubahan routing, dan `MENU_HIDDEN_APPS` membuktikan visibilitas bisa dipisahkan
-dari pendaftaran.
-
-Pekerjaan yang diperlukan: memindahkan registri aplikasi dari `.env` ke penyimpanan
-bersama, dan membuat gateway membacanya. **Menyentuh jalur kritis** — sebaiknya dikerjakan
-saat tidak ada tekanan waktu.
-
-### Disclaimer AI di bot e-learning
-
-Satu baris di `wa_webhook.php`:
-
-```php
-kirim_wa($nomor, "🤖 *Jawaban AI:*\n\n{$jawaban}\n\n_⚠️ Jawaban AI bisa keliru — pastikan dengan guru atau buku._\n\n_Punya pertanyaan lain? Ketik *batal* untuk kembali._ 😊");
-```
-
-Sudah terbukti perlu: AI pernah menyebut "1906 oleh Marconi" (seharusnya 1904 oleh
-Fleming) dan mengarang nama yang tidak ada kaitannya. Setelah prompt diperbaiki, kualitas
-naik jauh — tapi masih keliru pada detail seperti afiliasi.
-
-Siswa SMK cenderung menganggap jawaban rapi sebagai pasti benar. Disclaimer melatih
-kebiasaan memverifikasi.
+Tabel klien juga belum menampilkan **Route Check URL** (hanya Webhook), sehingga tidak
+bisa diperiksa dari antarmuka.
 
 ### Alert lebih dini untuk kuota
 
@@ -98,6 +80,12 @@ Menghilangkan `EADDRNOTAVAIL` saat boot dan potensi alarm palsu dari watchdog la
 Perintahnya ada di [`operasional.md`](operasional.md).
 
 Opsional — sistem sudah terbukti pulih sendiri.
+
+### Kartu "Route Check URL" di App Settings aplikasi
+
+kitaCatat sudah punya kartu "Webhook URL" yang menampilkan URL lengkap dengan tombol
+salin. Route Check URL belum. Karena keduanya memakai token yang sama, rumusnya hanya
+mengganti nama berkas — tapi kartu tersendiri akan mengurangi salah ketik.
 
 ### Upgrade Baileys 7.x
 

@@ -176,9 +176,7 @@ function writeEnvValues(envPath, pairs) {
     // Tulis atomik: berkas sementara lalu rename, supaya .env tidak pernah
     // dalam keadaan setengah tertulis kalau proses terhenti di tengah.
     const tmp = path.join(path.dirname(envPath), `.env.tmp-${process.pid}`);
-    // Pastikan berkas berakhir dengan baris baru: tanpa itu, penambahan
-    // berikutnya lewat `echo >> .env` akan menempel ke baris terakhir.
-    fs.writeFileSync(tmp, out.join('\n').replace(/\n*$/, '\n'), { mode: 0o600 });
+    fs.writeFileSync(tmp, out.join('\n'), { mode: 0o600 });
     fs.renameSync(tmp, envPath);
 
     return { ok: true, msg: `${keys.length} pengaturan disimpan`, backup: path.basename(backup) };
@@ -282,7 +280,14 @@ function simpanKlien(file, clients) {
   }
 }
 
-function validasiKlien({ id, label, numbers, webhook_url, route_check_url }) {
+// Format 'fonnte_like' HANYA untuk migrasi klien dari bridge khusus
+// (kitaCatat, AdaptLearn) — aplikasi itu mendeteksi Whacenter lewat
+// isset($data['from']), jadi payload generik wa-api (yang menyertakan
+// 'from') akan salah tafsir. 'generic' adalah pilihan yang benar untuk
+// SEMUA klien baru.
+const PAYLOAD_FORMATS = ['generic', 'fonnte_like'];
+
+function validasiKlien({ id, label, numbers, webhook_url, route_check_url, payload_format }) {
   if (!CLIENT_ID_RE.test(String(id || ''))) {
     return { ok: false, msg: 'ID aplikasi: huruf kecil, angka, - atau _ (2–32 karakter)' };
   }
@@ -293,16 +298,20 @@ function validasiKlien({ id, label, numbers, webhook_url, route_check_url }) {
       return { ok: false, msg: 'URL harus diawali http:// atau https://' };
     }
   }
+  const format = String(payload_format || 'generic').trim();
+  if (!PAYLOAD_FORMATS.includes(format)) {
+    return { ok: false, msg: `Format payload tidak dikenal: ${format}` };
+  }
   const nomor = String(numbers || '')
     .split(/[\s,;]+/).map(apistore.normalisasiNomor).filter(Boolean);
   for (const n of nomor) {
     if (n.length < 10 || n.length > 15) return { ok: false, msg: `Nomor "${n}" tidak masuk akal panjangnya` };
   }
-  return { ok: true, numbers: nomor };
+  return { ok: true, numbers: nomor, payload_format: format };
 }
 
 module.exports = {
-  bacaKlien, simpanKlien, validasiKlien, CLIENT_ID_RE,
+  bacaKlien, simpanKlien, validasiKlien, CLIENT_ID_RE, PAYLOAD_FORMATS,
   hashToken: apistore.hashToken,
   newApiToken: apistore.newToken,
   tokenPrefix: apistore.tokenPrefix,

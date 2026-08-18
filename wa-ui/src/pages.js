@@ -294,7 +294,7 @@ function integrations({ clients, flash, newToken, apiBase, botNumber, gatewayLab
       <td>${c.enabled === false ? '<span class="tag bad">nonaktif</span>' : '<span class="tag out">aktif</span>'}</td>
       <td class="faint">${esc(c.token_prefix || '?')}…</td>
       <td>${nomor}</td>
-      <td>${c.webhook_url ? `<span class="faint">${esc(c.webhook_url)}</span>` : '<span class="faint">— (kirim saja)</span>'}</td>
+      <td>${c.webhook_url ? `<span class="faint">${esc(c.webhook_url)}</span>` : '<span class="faint">— (kirim saja)</span>'}${c.payload_format === 'fonnte_like' ? ' <span class="tag dim">fonnte_like</span>' : ''}</td>
       <td class="row" style="gap:5px">
         <form method="post" action="/integrations/token" style="margin:0">
           <input type="hidden" name="id" value="${esc(c.id)}">
@@ -352,6 +352,25 @@ function integrations({ clients, flash, newToken, apiBase, botNumber, gatewayLab
                  style="width:100%;max-width:560px">
           <div class="faint" style="font-size:12px;margin-top:4px">Kosongkan bila aplikasi hanya mengirim,
           tidak menerima. Isi bila ingin membalas perintah lewat WhatsApp.</div>
+        </div>
+        <div style="margin-bottom:12px">
+          <input type="text" name="route_check_url" placeholder="Route check URL (opsional) — untuk basis pengguna besar"
+                 style="width:100%;max-width:560px">
+          <div class="faint" style="font-size:12px;margin-top:4px">Isi hanya bila aplikasi punya banyak pengguna
+          sendiri yang tidak praktis didaftarkan satu-satu sebagai nomor. Dicek lewat POST
+          <code>{"phone_number":"62xxx"}</code>, dijawab <code>{"is_user":true|false}</code>. Hasilnya di-cache
+          untuk mengurangi beban ke server aplikasi.</div>
+        </div>
+        <div style="margin-bottom:12px">
+          <label style="display:block;font-size:13px;margin-bottom:5px">Format payload</label>
+          <select name="payload_format" style="width:220px">
+            <option value="generic" selected>generic (aplikasi baru)</option>
+            <option value="fonnte_like">fonnte_like (migrasi dari bridge)</option>
+          </select>
+          <div class="faint" style="font-size:12px;margin-top:4px"><b>generic</b> untuk semua aplikasi baru.
+          <b>fonnte_like</b> hanya dipakai memindahkan aplikasi yang sebelumnya sudah memakai bridge khusus
+          (kitaCatat, AdaptLearn) — payload dikirim meniru Fonnte apa adanya, tanpa field <code>from</code>,
+          supaya kode PHP yang ada tidak perlu diubah.</div>
         </div>
         <button class="btn" type="submit">Tambah &amp; buat token</button>
       </form>

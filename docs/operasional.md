@@ -10,7 +10,7 @@
 pm2 status
 ```
 
-Yang dilihat: keenam proses `online`, dan **counter restart (`↺`) tidak naik**. Counter
+Yang dilihat: keempat proses `online`, dan **counter restart (`↺`) tidak naik**. Counter
 yang merangkak adalah tanda paling awal ada yang tidak beres.
 
 Panel: `http://100.73.93.74:8091` — halaman Ringkasan memuat strip denyut 48 status
@@ -46,7 +46,7 @@ Pemakaian nyata      : 118–131 MB                      ← tepat di ambang
 Verifikasi nilai yang **benar-benar dipakai**:
 
 ```bash
-for p in wa-gateway kitacatat-bridge elearning-bridge wa-watchdog wa-ui wa-api; do
+for p in wa-gateway wa-api wa-watchdog wa-ui; do
   v=$(pm2 describe $p 2>/dev/null | grep -i "max memory restart" | grep -o '[0-9]\+')
   echo "$p: $((v/1048576)) MB"
 done
@@ -100,7 +100,7 @@ require('dotenv').config({ override: true });
 **Pemeriksaan lima detik:**
 
 ```bash
-for d in wa-gateway kitacatat-bridge elearning-bridge wa-watchdog wa-ui wa-api; do
+for d in wa-gateway wa-api wa-watchdog wa-ui; do
   n=$(grep -cE '^[A-Z0-9_]+=' ~/$d/.env)
   inj=$(pm2 logs $d --lines 20 --nostream 2>/dev/null | grep -o 'injected env ([0-9]*)' | tail -1)
   echo "$d: .env=$n  $inj"
@@ -210,6 +210,113 @@ Beberapa kali perintah pemeriksaan sendiri yang salah, memberi rasa aman atau al
 
 **Periksa apakah perintah verifikasi benar-benar mengukur yang dimaksud.**
 
+### Jebakan 4: `WEBHOOK_TIMEOUT_MS` lebih kecil dari `ACK_TIMEOUT_MS`
+
+Muncul saat migrasi kitaCatat ke wa-api (17 Agu 2026). Gejala: inbound `httpStatus: 200`
+normal, tapi balasan tidak pernah sampai; log wa-api menampilkan
+`The operation was aborted due to timeout`.
+
+Penyebabnya **jendela tunggu yang bersarang**:
+
+```
+wa-api menunggu webhook aplikasi selesai      (WEBHOOK_TIMEOUT_MS)
+    └─ aplikasi memanggil BALIK /send wa-api,
+       yang menunggu ack dari gateway         (ACK_TIMEOUT_MS)
+```
+
+Kalau jendela luar lebih pendek dari jendela dalam, wa-api membatalkan sebelum sempat
+tahu balasannya sebenarnya berhasil. Aplikasi lalu jatuh ke fallback (Fonnte) yang juga
+mati, dan pengguna tidak menerima apa pun.
+
+**Aturannya:** `WEBHOOK_TIMEOUT_MS` **harus lebih besar** dari `ACK_TIMEOUT_MS`, dengan
+kelonggaran. Nilai sekarang: 50000 vs 20000.
+
+Angka 50 detik dipilih karena AdaptLearn memanggil AI (Groq) yang bisa memakan puluhan
+detik — `elearning-bridge` lama memakai 45 detik untuk alasan yang sama. Ini hanya batas
+maksimum menunggu; tidak memperlambat apa pun yang normal.
+
+```bash
+grep -E '^WEBHOOK_TIMEOUT_MS=|^ACK_TIMEOUT_MS=' ~/wa-api/.env
+```
+
+### Jebakan 5: shared hosting tidak bisa menjangkau IP Tailscale
+
+wa-api terikat ke `100.73.93.74:8093` (IP Tailscale). VPS AdaptLearn bisa menjangkaunya
+karena punya Tailscale. **Shared hosting kitaCatat tidak bisa, dan tidak akan pernah bisa.**
+
+Gejalanya halus: `outgoing.log` aplikasi menampilkan `STATUS: FAIL | fallback-fonnte:`
+dengan `detail` **kosong** — gagal sebelum permintaan terkirim, jadi tidak ada pesan
+error dari sisi mana pun. Log wa-api tidak menampilkan apa-apa, karena permintaannya
+memang tidak pernah sampai.
+
+**Solusinya:** tambahkan hostname ke Cloudflare Tunnel yang sudah berjalan.
+
+| Aplikasi | Cara menjangkau wa-api |
+|---|---|
+| Punya Tailscale (VPS, mesin sendiri) | `http://100.73.93.74:8093/send` |
+| Shared hosting / tanpa Tailscale | `https://waapi.simbiot.id/send` |
+
+Config tunnel di `/etc/cloudflared/config.yml`. Blok baru **wajib** diletakkan sebelum
+`- service: http_status:404` — itu penangkap sisa; apa pun di bawahnya diabaikan.
+
+### Jebakan 6: token disalin manual
+
+Tiga kegagalan berbeda dalam satu hari, semuanya dari salin-tempel token:
+
+| Gejala | Sebab |
+|---|---|
+| Panjang token 16 | `grep 'token='` menangkap baris **komentar** `<webhook_secret>` lebih dulu, bukan baris konfigurasi |
+| Panjang token 65 (harusnya 64) | Spasi ikut tersalin dari terminal yang membungkus baris |
+| URL jadi `[teks](url)` | Disalin dari sumber yang mengubah teks jadi tautan otomatis |
+
+**Aturan yang dipakai sejak itu:** ambil nilai langsung dari sumber yang sudah terbukti
+(`.env` yang sedang bekerja), lewat skrip yang memverifikasi panjangnya dengan `assert`,
+bukan diketik atau ditempel ulang.
+
+```bash
+# BENAR — patok pada nama variabel di awal baris
+grep '^KITACATAT_WEBHOOK_URL=' ~/kitacatat-bridge/.env | grep -oP '(?<=token=)[^"& ]+'
+
+# SALAH — bisa menangkap baris komentar
+grep -oP '(?<=token=)[^"& ]+' ~/kitacatat-bridge/.env | head -1
+```
+
+Kalau token terlanjur salah tersimpan, perbaiki di tempat tanpa mengetik ulang:
+
+```sql
+-- membuang spasi dari nilai yang sudah ada
+UPDATE app_settings SET `value` = REPLACE(`value`, ' ', '') WHERE `key` = 'wa_gateway_send_token';
+```
+
+### Jebakan 7: model Groq dihapus dari katalog
+
+Terjadi **dua kali dalam sepuluh hari** (11 dan 18 Agu 2026). Bot menjawab
+*"Maaf, asisten AI sedang tidak tersedia"* — pesan fallback dari `tanya_ai()`, bukan
+error jaringan.
+
+**Tersangka pertama: model yang dipakai sudah tidak ada**, bukan gateway atau koneksi.
+
+```bash
+# [VPS AdaptLearn]
+cd /var/www/html/aibotlms
+KEY=$(grep "GROQ_API_KEY" config/config.php | sed "s/.*'\(.*\)'.*/\1/")
+curl -s -o /dev/null -w "key valid? HTTP %{http_code}\n" https://api.groq.com/openai/v1/models -H "Authorization: Bearer $KEY"
+curl -s https://api.groq.com/openai/v1/models -H "Authorization: Bearer $KEY" | grep -o '"id":"[^"]*"' | sed 's/"id":"//;s/"//' | sort
+unset KEY
+mysql -N -B -u elearning_user -p elearning_adaptif -e "SELECT nilai FROM pengaturan WHERE kunci='wa_ai_model';"
+```
+
+Key HTTP 200 + model tidak ada di daftar = ganti modelnya. Riwayat: `llama-4-scout` →
+`llama-3.3-70b-versatile` → `openai/gpt-oss-120b`.
+
+**Selaraskan dua tempat:** `pengaturan.wa_ai_model` (yang dipakai) **dan** `GROQ_MODEL`
+di `config/config.php` — supaya tidak ada dua sumber kebenaran yang berbeda.
+
+Model baru bisa berperilaku berbeda. `gpt-oss-120b` lebih boros token (menghasilkan
+bagian penalaran juga) sehingga `max_tokens` perlu dinaikkan 400 → 900, dan cenderung
+menulis rumus dalam LaTeX yang tidak terbaca di WhatsApp — diatasi lewat aturan format
+di `wa_ai_prompt`.
+
 ## Watchdog: lima lapis deteksi
 
 | Lapis | Mendeteksi | Cara |
@@ -245,9 +352,9 @@ pm2 restart wa-watchdog
 
 ## Ketahanan reboot
 
-Terverifikasi lulus dengan enam proses. Yang perlu diketahui:
+Terverifikasi lulus (saat itu dengan enam proses; kini empat). Yang perlu diketahui:
 
-`elearning-bridge`, `wa-ui`, dan `wa-api` terikat ke IP Tailscale. Saat boot, PM2 kadang
+`wa-ui` dan `wa-api` terikat ke IP Tailscale. Saat boot, PM2 kadang
 start **sebelum** Tailscale siap → `EADDRNOTAVAIL` → proses keluar → PM2 mencoba lagi
 5 detik kemudian → berhasil. Terlihat sebagai counter `↺ 1`.
 
@@ -302,8 +409,8 @@ for a in d:
 ```bash
 cd ~
 tar -czf ~/wa-full-backup-$(date +%Y%m%d-%H%M).tar.gz \
-  wa-gateway/auth_session/ wa-gateway/.env kitacatat-bridge/.env \
-  elearning-bridge/.env wa-watchdog/.env wa-ui/.env wa-api/.env wa-api/clients.json
+  wa-gateway/auth_session/ wa-gateway/.env \
+  wa-watchdog/.env wa-ui/.env wa-api/.env wa-api/clients.json
 chmod 600 ~/wa-full-backup-*.tar.gz
 ls -lh ~/wa-full-backup-*.tar.gz
 ```

@@ -54,7 +54,17 @@ const CFG = {
   clientsFile: required('CLIENTS_FILE'),
   ackTimeout: intEnv('ACK_TIMEOUT_MS', 20000),
   webhookTimeout: intEnv('WEBHOOK_TIMEOUT_MS', 15000),
-  routeCheckTimeout: intEnv('ROUTE_CHECK_TIMEOUT_MS', 2500)
+  routeCheckTimeout: intEnv('ROUTE_CHECK_TIMEOUT_MS', 2500),
+  // Nomor gateway sendiri. Hanya dipakai untuk mengisi field `device` saat
+  // payload_format='fonnte_like' — aplikasi lama memakainya sebagai pengaman
+  // anti-loop (menolak pesan yang seolah dikirim oleh nomor bot sendiri).
+  deviceNumber: (process.env.BOT_DEVICE_NUMBER || '').trim(),
+  // Cache route check per klien. Diukur langsung pada kitacatat-bridge:
+  // 85% waktu route check habis di TLS handshake ke hosting (~0,6 detik),
+  // bukan di query database (~0,1 detik). Tanpa cache, memindahkan klien
+  // berbasis-pengguna-besar ke wa-api adalah regresi performa yang nyata.
+  routeCacheTrueMs: intEnv('ROUTE_CACHE_TRUE_MIN', 360) * 60000,
+  routeCacheFalseMs: intEnv('ROUTE_CACHE_FALSE_MIN', 5) * 60000
 };
 
 if (CFG.host === '0.0.0.0') {
@@ -154,6 +164,30 @@ client.on('message', (topic, buf) => {
   }
 });
 
+// ---------- Cache route check (per klien) ----------
+// Kunci disusun `${clientId}:${phone}` karena satu proses wa-api melayani
+// banyak klien sekaligus — beda dari kitacatat-bridge yang hanya punya 1 klien.
+const routeCache = new Map();
+
+function cacheGet(clientId, phone) {
+  const key = `${clientId}:${phone}`;
+  const hit = routeCache.get(key);
+  if (!hit) return null;
+  if (Date.now() > hit.until) { routeCache.delete(key); return null; }
+  return hit.isUser;
+}
+function cacheSet(clientId, phone, isUser) {
+  const key = `${clientId}:${phone}`;
+  routeCache.set(key, {
+    isUser,
+    until: Date.now() + (isUser ? CFG.routeCacheTrueMs : CFG.routeCacheFalseMs)
+  });
+  if (routeCache.size > 5000) {
+    const now = Date.now();
+    for (const [k, v] of routeCache) if (now > v.until) routeCache.delete(k);
+  }
+}
+
 // ---------- Route query: nomor ini milik salah satu klien? ----------
 async function handleRouteQuery(p) {
   const reply = (isUser) =>
@@ -170,6 +204,12 @@ async function handleRouteQuery(p) {
   // 2. Klien yang punya route_check_url sendiri (untuk basis pengguna besar).
   const kandidat = store.aktif().filter((c) => c.route_check_url);
   for (const c of kandidat) {
+    const cached = cacheGet(c.id, p.phone_number);
+    if (cached !== null) {
+      log.debug({ phone: p.phone_number, klien: c.id, isUser: cached }, 'Route query dari cache');
+      if (cached) return reply(true);
+      continue; // false dari cache -> coba klien lain, jangan langsung reply(false)
+    }
     try {
       const res = await fetch(c.route_check_url, {
         method: 'POST',
@@ -181,11 +221,15 @@ async function handleRouteQuery(p) {
         signal: AbortSignal.timeout(CFG.routeCheckTimeout)
       });
       const j = await res.json().catch(() => null);
-      if (j && j.is_user === true) {
+      const isUser = !!(j && j.is_user === true);
+      cacheSet(c.id, p.phone_number, isUser);
+      if (isUser) {
         log.info({ phone: p.phone_number, klien: c.id }, 'Route query: cocok route_check');
         return reply(true);
       }
     } catch (err) {
+      // Kegagalan jaringan TIDAK di-cache — gangguan sesaat tidak boleh
+      // membuat seseorang dianggap bukan pemilik selama berjam-jam.
       log.warn({ klien: c.id, err: err.message }, 'route_check klien gagal');
     }
   }
@@ -205,6 +249,11 @@ async function handleRouteQueryKlien(id, p) {
   if ((c.numbers || []).some((x) => normalisasiNomor(x) === n)) return balas(true);
 
   if (c.route_check_url) {
+    const cached = cacheGet(id, p.phone_number);
+    if (cached !== null) {
+      log.debug({ klien: id, isUser: cached }, 'Route query dari cache');
+      return balas(cached);
+    }
     try {
       const res = await fetch(c.route_check_url, {
         method: 'POST',
@@ -216,12 +265,49 @@ async function handleRouteQueryKlien(id, p) {
         signal: AbortSignal.timeout(CFG.routeCheckTimeout)
       });
       const j = await res.json().catch(() => null);
-      return balas(!!(j && j.is_user === true));
+      const isUser = !!(j && j.is_user === true);
+      cacheSet(id, p.phone_number, isUser);
+      return balas(isUser);
     } catch (err) {
       log.warn({ klien: id, err: err.message }, 'route_check klien gagal');
     }
   }
   balas(false);
+}
+
+/**
+ * Bentuk payload yang dikirim ke webhook klien.
+ *
+ * 'generic' (bawaan): kontrak wa-api sendiri, dipakai klien baru (presensi, dll).
+ *
+ * 'fonnte_like': meniru payload Fonnte APA ADANYA — dipakai klien yang
+ * dipindahkan dari bridge khusus (kitaCatat, AdaptLearn) tanpa mengubah kode
+ * PHP mereka. PENTING: field `from` SENGAJA tidak disertakan — kedua aplikasi
+ * itu mendeteksi Whacenter lewat `isset($data['from'])`; menyertakannya akan
+ * membuat pesan salah masuk ke cabang parsing Whacenter secara senyap.
+ */
+function buildPayload(msg, klien) {
+  if (klien.payload_format === 'fonnte_like') {
+    return {
+      device: CFG.deviceNumber,
+      sender: msg.phone_number,
+      pengirim: msg.phone_number,
+      message: msg.text,
+      pesan: msg.text,
+      name: msg.push_name || 'Pengguna',
+      pushname: msg.push_name || 'Pengguna',
+      type: 'text',
+      isgroup: false
+    };
+  }
+  return {
+    from: msg.from,                 // LID — kirim balik apa adanya bila ingin membalas
+    phone_number: msg.phone_number, // nomor bersih 62xxx
+    name: msg.push_name || null,
+    message: msg.text,
+    message_id: msg.message_id,
+    timestamp: msg.timestamp
+  };
 }
 
 // ---------- Inbound: teruskan ke webhook klien pemilik nomor ----------
@@ -238,14 +324,7 @@ async function handleInbound(msg, klienId) {
     return;
   }
 
-  const payload = {
-    from: msg.from,                 // LID — kirim balik apa adanya bila ingin membalas
-    phone_number: msg.phone_number, // nomor bersih 62xxx
-    name: msg.push_name || null,
-    message: msg.text,
-    message_id: msg.message_id,
-    timestamp: msg.timestamp
-  };
+  const payload = buildPayload(msg, klien);
 
   try {
     const res = await fetch(klien.webhook_url, {
@@ -257,6 +336,11 @@ async function handleInbound(msg, klienId) {
       body: JSON.stringify(payload),
       signal: AbortSignal.timeout(CFG.webhookTimeout)
     });
+    // Webhook menerima pesannya = nomor ini memang dilayani klien ini.
+    // Menyegarkan cache di sini membuat route query berikutnya tidak perlu
+    // menghubungi route_check_url sama sekali. Perilaku ini menyalin
+    // kitacatat-bridge yang sudah terbukti bekerja di produksi.
+    if (res.status === 200 && msg.phone_number) cacheSet(klien.id, msg.phone_number, true);
     log.info({ klien: klien.id, phone: msg.phone_number, httpStatus: res.status }, 'Inbound diteruskan ke webhook');
   } catch (err) {
     log.error({ klien: klien.id, err: err.message }, 'Gagal meneruskan ke webhook');
@@ -358,12 +442,20 @@ const server = http.createServer(async (req, res) => {
         log.warn({ klien: klien.id, target, reason: ack.reason }, '/send ditolak');
         return jawab(422, {
           ok: false, error: ack.reason || 'gagal',
-          message: penjelasan, request_id: ack.request_id
+          message: penjelasan, request_id: ack.request_id,
+          // Field 'detail' khusus untuk konsumen bergaya bridge lama
+          // (WASender::sendViaGateway() membaca $json['detail']). Tanpa ini,
+          // kegagalan tercatat sebagai `null` — bukan salah, tapi tidak
+          // informatif saat dilihat lewat logs/outgoing.log aplikasi.
+          detail: penjelasan || ack.reason || 'gagal'
         });
       }
 
       log.info({ klien: klien.id, target, status: ack.status }, '/send selesai');
-      return jawab(200, { ok: true, status: ack.status, request_id: ack.request_id });
+      return jawab(200, {
+        ok: true, status: ack.status, request_id: ack.request_id,
+        detail: `${ack.status} via wa-gateway`
+      });
     }
 
     jawab(404, { ok: false, error: 'not_found' });

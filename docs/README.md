@@ -14,13 +14,17 @@ Satu nomor WhatsApp (`6285111308087`) melayani beberapa aplikasi internal sekali
 Berjalan di satu mesin (X200MA, Zorin OS 17.3) sebagai enam proses PM2.
 
 ```
-                                      X200MA
-   WhatsApp ─── wa-gateway ───┬── MQTT ──┬── kitacatat-bridge ───→ kitaCatat
-                              │          ├── elearning-bridge ───→ AdaptLearn PRE
-                              │          └── wa-api ───────────→ aplikasi lain
-                              │                                   (HTTP + token)
-                     wa-watchdog · wa-ui
+                                   X200MA
+   WhatsApp ─── wa-gateway ───┬── MQTT ──── wa-api ──┬──→ kitaCatat
+                              │                      ├──→ AdaptLearn PRE
+                              │                      ├──→ Presensi
+                              │                      └──→ aplikasi lain
+                     wa-watchdog · wa-ui                  (HTTP + token)
 ```
+
+Sejak 18 Agu 2026 **semua aplikasi memakai jalur yang sama** (wa-api). Tidak ada lagi
+bridge khusus per aplikasi — kitaCatat dan AdaptLearn diperlakukan persis seperti
+aplikasi baru mana pun.
 
 ## Prinsip yang tidak dinegosiasikan
 
@@ -38,7 +42,7 @@ Tiga hal yang paling sering menyelamatkan waktu:
 
 ```bash
 # 1. Apakah .env benar-benar terpakai? (angka harus SAMA)
-for d in wa-gateway kitacatat-bridge elearning-bridge wa-watchdog wa-ui wa-api; do
+for d in wa-gateway wa-api wa-watchdog wa-ui; do
   n=$(grep -cE '^[A-Z0-9_]+=' ~/$d/.env)
   inj=$(pm2 logs $d --lines 20 --nostream 2>/dev/null | grep -o 'injected env ([0-9]*)' | tail -1)
   echo "$d: .env=$n  $inj"
@@ -48,7 +52,7 @@ done
 sudo tail -30 /var/log/mosquitto/mosquitto.log | grep "New client" | tail -6
 
 # 3. Apakah batas memori PM2 sesuai berkas config?
-for p in wa-gateway kitacatat-bridge elearning-bridge wa-watchdog wa-ui wa-api; do
+for p in wa-gateway wa-api wa-watchdog wa-ui; do
   v=$(pm2 describe $p 2>/dev/null | grep -i "max memory restart" | grep -o '[0-9]\+')
   echo "$p: $((v/1048576)) MB"
 done

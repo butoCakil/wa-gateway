@@ -5,10 +5,21 @@ Tiga pola, dipilih menurut kemampuan aplikasinya.
 | Pola | Untuk | Perlu SSH? |
 |---|---|---|
 | **wa-api** | Aplikasi apa pun yang bisa memanggil HTTP | Tidak (kecuali punya webhook) |
-| **Bridge khusus** | Aplikasi dengan basis pengguna sendiri (ratusan user) | Ya |
+| ~~Bridge khusus~~ | *Tidak dipakai lagi sejak 18 Agu 2026 — semua lewat wa-api* | — |
 | **MQTT langsung** | Aplikasi yang bisa menjalankan proses long-running | Ya |
 
-Kalau ragu, mulai dari **wa-api**.
+**Pakai wa-api.** Sejak 18 Agu 2026 semua aplikasi memakainya, termasuk kitaCatat dan
+AdaptLearn yang sebelumnya punya bridge sendiri. Pola bridge khusus disimpan di bagian
+bawah hanya sebagai rujukan sejarah.
+
+### Cara wa-api menjangkau aplikasi Anda
+
+| Mesin aplikasi | URL yang dipanggil aplikasi |
+|---|---|
+| Punya Tailscale (VPS, mesin sendiri) | `http://100.73.93.74:8093/send` |
+| Shared hosting / tanpa Tailscale | `https://waapi.simbiot.id/send` |
+
+Shared hosting **tidak bisa** menjangkau IP Tailscale — gunakan alamat tunnel.
 
 ---
 

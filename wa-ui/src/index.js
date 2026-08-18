@@ -312,7 +312,8 @@ const server = http.createServer(async (req, res) => {
       const id = String(form.id || '').trim().toLowerCase();
       const v = ops.validasiKlien({
         id, label: form.label, numbers: form.numbers,
-        webhook_url: form.webhook_url, route_check_url: form.route_check_url
+        webhook_url: form.webhook_url, route_check_url: form.route_check_url,
+        payload_format: form.payload_format
       });
       if (!v.ok) { flash = { ok: false, msg: v.msg }; return redirect('/integrations'); }
 
@@ -329,6 +330,7 @@ const server = http.createServer(async (req, res) => {
         webhook_url: String(form.webhook_url || '').trim() || null,
         webhook_token: ops.newApiToken().slice(0, 32), // token yang dikirim bridge ke webhook
         route_check_url: String(form.route_check_url || '').trim() || null,
+        payload_format: v.payload_format, // 'generic' (bawaan) atau 'fonnte_like'
         numbers: v.numbers, enabled: true,
         created_at: new Date().toISOString()
       });

@@ -18,8 +18,11 @@ ditebak.
 | `wa-api` | Pintu masuk HTTP untuk aplikasi mana pun | 8093 |
 | `wa-ui` | Panel operator web | 8091 |
 | `wa-watchdog` | Lima lapis deteksi + alert Telegram | — |
-| `kitacatat-bridge` | Jembatan MQTT↔HTTP ke kitaCatat | 8090 |
-| `elearning-bridge` | Jembatan MQTT↔HTTP ke AdaptLearn PRE | 8092 |
+
+> **Sejarah:** sampai 18 Agu 2026 ada dua proses tambahan, `kitacatat-bridge` (8090) dan
+> `elearning-bridge` (8092) — satu bridge khusus per aplikasi. Keduanya sudah dipensiunkan;
+> kitaCatat dan AdaptLearn kini memakai wa-api seperti aplikasi lain. Foldernya masih ada
+> di disk sebagai jalur rollback, tapi tidak dijalankan.
 
 Semuanya berkomunikasi lewat **Mosquitto** di mesin yang sama. MQTT dipilih karena
 sudah ada untuk keperluan lain, dan karena pola publish/subscribe cocok untuk sistem
@@ -116,7 +119,7 @@ tidak menerima apa pun. Watchdog lapis 5 menutup celah ini.
 
 Ada tiga, dipilih menurut kemampuan aplikasinya.
 
-### 1. Bridge khusus
+### 1. Bridge khusus — *tidak dipakai lagi, disimpan sebagai rujukan*
 
 Untuk aplikasi dengan basis pengguna sendiri yang tidak bisa menjalankan proses
 long-running (PHP di shared hosting atau VPS).
@@ -133,7 +136,7 @@ Bridge juga menyimpan **cache route check** — hasil "nomor ini user kami" disi
 Alasannya terukur: 85% waktu route check habis di TLS handshake ke hosting (~0,6 detik,
 kadang lebih), bukan di query database (~0,1 detik).
 
-### 2. wa-api (disarankan untuk aplikasi baru)
+### 2. wa-api — **cara standar untuk SEMUA aplikasi**
 
 Pintu masuk HTTP tetap. Aplikasi cukup memanggil satu URL dengan Bearer token.
 
@@ -145,6 +148,30 @@ Klien yang punya **webhook** didaftarkan tambahan sebagai `api/<id>` dengan nama
 supaya menu pilihan menampilkan "Presensi Sekolah", bukan "api". Topik jadi bersarang
 (`wa/inbound/api/presensi`) — dan justru itu yang membuat satu aturan ACL
 `wa/inbound/api/+` mencakup semua klien mendatang.
+
+**`payload_format` per klien.** Aplikasi yang dipindahkan dari bridge lama memakai
+`fonnte_like` — wa-api mengirim payload meniru Fonnte apa adanya, **tanpa field `from`**,
+sehingga kode PHP aplikasi tidak perlu diubah sebaris pun. Aplikasi baru memakai
+`generic` (payload wa-api sendiri, memuat `from` berupa LID).
+
+Field `from` sengaja dihilangkan pada `fonnte_like` karena kitaCatat dan AdaptLearn
+mendeteksi gateway lama lewat `isset($data['from'])` — menyertakannya membuat pesan
+salah masuk ke cabang parsing yang keliru, secara senyap.
+
+**Dua cara mengenali pemilik nomor:**
+
+| Cara | Untuk | Bagaimana |
+|---|---|---|
+| Daftar nomor tetap | Klien kecil (notifikasi ke 1–2 admin) | Dicocokkan langsung, tanpa panggilan jaringan |
+| **Route Check URL** | Klien dengan basis pengguna sendiri (kitaCatat, AdaptLearn) | wa-api bertanya ke server aplikasi: "nomor ini pengguna Anda?" |
+
+Route Check URL adalah **inti** dari gateway satu-nomor-banyak-aplikasi. Fonnte dan
+WhaCenter tidak memerlukannya karena satu nomor hanya melayani satu aplikasi — begitu
+pesan masuk, tidak ada pertanyaan siapa pemiliknya. Di sini ada.
+
+Hasilnya di-cache (true 6 jam, false 5 menit) supaya server aplikasi tidak dibebani
+berulang. Kegagalan jaringan **tidak** di-cache — gangguan sesaat tidak boleh membuat
+seseorang dianggap bukan pengguna selama berjam-jam.
 
 Klien **notifikasi-saja** tidak didaftarkan sebagai app terpisah. Mereka mengirim lewat
 app `api` yang **disembunyikan dari menu** (`MENU_HIDDEN_APPS`) — terdaftar agar bisa
