@@ -42,7 +42,7 @@ function extractPhoneNumber(key) {
   return digits || null;
 }
 
-function registerMessageHandler(sock, { onMessage, log }) {
+function registerMessageHandler(sock, { onMessage, log, markAsRead = true }) {
   sock.ev.on('messages.upsert', ({ messages, type }) => {
     if (type !== 'notify') return;
     for (const m of messages) {
@@ -53,6 +53,22 @@ function registerMessageHandler(sock, { onMessage, log }) {
         if (!jid || jid.endsWith('@g.us') || jid === 'status@broadcast' || jid.endsWith('@newsletter')) {
           continue;
         }
+
+        // Tandai dibaca SEBELUM diproses — meniru urutan manusia (baca dulu,
+        // baru balas beberapa saat kemudian via jeda kirim acak yang sudah
+        // ada di queue.js). Berlaku untuk semua pesan personal, termasuk
+        // yang belum ditangani isinya (stiker/audio), karena manusia tetap
+        // "melihat" pesan semacam itu sebelum memutuskan tidak membalasnya.
+        //
+        // SENGAJA tidak di-await: kegagalan menandai dibaca (mis. jaringan
+        // sempat putus) TIDAK BOLEH menghentikan atau menunda pemrosesan
+        // pesan. Ini kosmetik di sisi WhatsApp, bukan bagian dari alur inti.
+        if (markAsRead) {
+          sock.readMessages([m.key]).catch((err) =>
+            log.warn({ err: err.message, from: jid }, 'Gagal menandai pesan dibaca')
+          );
+        }
+
         const text = extractText(m.message);
         if (!text) continue; // non-teks (stiker, audio, dll) belum ditangani di fase ini
 

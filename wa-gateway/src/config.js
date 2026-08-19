@@ -56,6 +56,15 @@ module.exports = {
   menuMaxInvalidAttempts: intEnv('MENU_MAX_INVALID_ATTEMPTS', 3),
   routeQueryTimeoutMs: intEnv('ROUTE_QUERY_TIMEOUT_MS', 2000),
   heartbeatMs: 5 * 60 * 1000,
+  // Tandai pesan sebagai "dibaca" (centang biru) segera setelah diterima,
+  // sebelum diproses. Meniru urutan manusia (baca dulu, baru balas) —
+  // selaras dengan jeda kirim acak yang sudah ada. Bisa dimatikan lewat
+  // MARK_AS_READ=0 tanpa ubah kode, kalau suatu saat perlu dinonaktifkan.
+  markAsRead: (process.env.MARK_AS_READ || '1') === '1',
+  // Tampilkan status "mengetik..." SELAMA jeda kirim yang sudah ada —
+  // bukan jeda tambahan, hanya memindahkan jeda itu ke sebelum kirim
+  // (semula setelah kirim, untuk spasi antar pesan) sekaligus menampilkannya.
+  showTyping: (process.env.SHOW_TYPING || '1') === '1',
   dbPath: process.env.DB_PATH || 'data/gateway.db',
   authDir: process.env.AUTH_DIR || 'auth_session',
   /**

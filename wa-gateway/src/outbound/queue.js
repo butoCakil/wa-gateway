@@ -124,6 +124,23 @@ function createOutboundQueue({ config, publishers, limiter, log }) {
         continue;
       }
 
+      // Jeda acak SEBELUM kirim (dipindah dari setelah-kirim; efek spasi
+      // antar pesan tetap sama untuk antrian berturut-turut, tapi kini
+      // pengguna benar-benar melihat jedanya — sebagai status "mengetik").
+      const delay =
+        config.sendDelayMinMs +
+        Math.random() * Math.max(config.sendDelayMaxMs - config.sendDelayMinMs, 0);
+
+      if (config.showTyping) {
+        // Non-blocking dengan sengaja: gagal menampilkan status mengetik
+        // (mis. WiFi X200MA sempat putus) TIDAK BOLEH menahan pengiriman
+        // pesan. Ini kosmetik, bukan bagian dari alur inti.
+        sock.sendPresenceUpdate('composing', jid).catch((err) =>
+          log.warn({ err: err.message, to: jid }, 'Gagal menampilkan status mengetik')
+        );
+      }
+      await sleep(delay);
+
       try {
         await sock.sendMessage(jid, { text: String(item.text || '') });
         logMessage({
@@ -135,6 +152,10 @@ function createOutboundQueue({ config, publishers, limiter, log }) {
         ack(item, 'sent');
         log.info({ to: jid, app: item.app || 'gateway' }, 'Pesan terkirim');
       } catch (err) {
+        if (config.showTyping) {
+          // Hentikan status "mengetik" yang menggantung kalau pengiriman gagal.
+          sock.sendPresenceUpdate('paused', jid).catch(() => {});
+        }
         logMessage({
           direction: 'outbound',
           phone: jid,
@@ -144,12 +165,6 @@ function createOutboundQueue({ config, publishers, limiter, log }) {
         ack(item, 'failed', 'send_error');
         log.error({ to: jid, err: err.message }, 'Gagal kirim pesan');
       }
-
-      // delay acak antar pesan, walau beda nomor tujuan (aturan bagian 7)
-      const delay =
-        config.sendDelayMinMs +
-        Math.random() * Math.max(config.sendDelayMaxMs - config.sendDelayMinMs, 0);
-      await sleep(delay);
     }
   }
 

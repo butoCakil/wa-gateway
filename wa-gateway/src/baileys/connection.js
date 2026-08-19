@@ -78,7 +78,7 @@ function startBaileys({ config, log, onStatus, onSocketReady, onSocketDown, onMe
       }
     });
 
-    registerMessageHandler(sock, { onMessage, log });
+    registerMessageHandler(sock, { onMessage, log, markAsRead: config.markAsRead });
     return sock;
   }
 
