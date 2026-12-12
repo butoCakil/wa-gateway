@@ -17,6 +17,9 @@ const { getDb } = require('../db/connection');
  *  - Pesan `urgent` dan balasan atas pesan pengguna sendiri tidak ditahan.
  *
  * `account_id` disiapkan sejak awal untuk Fase 6 (multi-nomor WhatsApp).
+ *
+ * Media (Des 2026): pesan foto/dokumen ikut ditahan. Metadatanya disimpan di
+ * kolom `media_json`; `text` berisi caption (string kosong bila tanpa caption).
  */
 function createHoldQueue({ config, sessionStore, outbound, publishers, isRecentlyForwarded, log }) {
   const db = getDb();
@@ -27,8 +30,8 @@ function createHoldQueue({ config, sessionStore, outbound, publishers, isRecentl
   const MAX_ATTEMPTS = 5;
 
   const insStmt = db.prepare(
-    `INSERT INTO held_messages (account_id, lid, session_app, from_app, text, created_at)
-     VALUES (?, ?, ?, ?, ?, ?)`
+    `INSERT INTO held_messages (account_id, lid, session_app, from_app, text, media_json, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`
   );
   const lidsStmt = db.prepare('SELECT DISTINCT lid FROM held_messages WHERE account_id = ?');
   const rowsStmt = db.prepare(
@@ -57,6 +60,14 @@ function createHoldQueue({ config, sessionStore, outbound, publishers, isRecentl
     return Number.isFinite(n) ? n : 0;
   };
   const label = (app) => config.appLabel(app);
+  const parseMedia = (row) => {
+    if (!row.media_json) return undefined;
+    try {
+      return JSON.parse(row.media_json);
+    } catch {
+      return undefined;
+    }
+  };
   const switchLine = (app) =>
     `Beralih ke ${label(app)}. Ketik /app untuk pilih aplikasi lain.`;
 
@@ -65,10 +76,14 @@ function createHoldQueue({ config, sessionStore, outbound, publishers, isRecentl
     for (const row of rows) {
       if (inflight.has(row.id)) continue;
       inflight.add(row.id);
+      const media = parseMedia(row);
+      let text = row.text;
+      if (labelled) text = row.text ? `[${label(row.session_app)}]\n${row.text}` : `[${label(row.session_app)}]`;
       outbound.enqueue({
         app: row.from_app || undefined,
         to: lid,
-        text: labelled ? `[${label(row.session_app)}]\n${row.text}` : row.text,
+        text,
+        media,
         onDone(status) {
           inflight.delete(row.id);
           if (status === 'sent') {
@@ -108,7 +123,7 @@ function createHoldQueue({ config, sessionStore, outbound, publishers, isRecentl
 
   /**
    * Keputusan untuk pesan keluar dari sebuah app (bukan pesan sistem gateway).
-   * @param {{app:string, sessionApp:string|null, to:string, text:string, request_id?:string, urgent?:boolean}} item
+   * @param {{app:string, sessionApp:string|null, to:string, text:string, media?:object, request_id?:string, urgent?:boolean}} item
    * @returns {'direct'|'held'}
    */
   function handlePush(item) {
@@ -119,6 +134,7 @@ function createHoldQueue({ config, sessionStore, outbound, publishers, isRecentl
         app: item.app,
         to: item.to,
         text: item.text,
+        media: item.media,
         request_id: item.request_id
       });
 
@@ -153,7 +169,15 @@ function createHoldQueue({ config, sessionStore, outbound, publishers, isRecentl
       return 'direct';
     }
 
-    insStmt.run(account, jid, sa, item.app || null, String(item.text), new Date().toISOString());
+    insStmt.run(
+      account,
+      jid,
+      sa,
+      item.app || null,
+      String(item.text || ''),
+      item.media ? JSON.stringify(item.media) : null,
+      new Date().toISOString()
+    );
     log.info({ jid, app: sa, active: s && s.app }, 'Pesan ditahan — pengguna masih aktif di sesi lain');
     if (item.request_id && item.app) {
       publishers.outboundAck(item.app, {

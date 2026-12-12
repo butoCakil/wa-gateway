@@ -56,3 +56,8 @@ CREATE TABLE IF NOT EXISTS held_messages (
   created_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
 CREATE INDEX IF NOT EXISTS idx_held_lid ON held_messages(account_id, lid);
+
+-- Kolom tambahan Des 2026 (media) TIDAK ditulis di sini, melainkan di
+-- migrate() pada db/connection.js, supaya database lama ikut mendapatkannya:
+--   message_log.media_type    TEXT  (null = teks, 'image', 'document')
+--   held_messages.media_json  TEXT  (JSON {type,id,mimetype,filename} atau null)

@@ -9,6 +9,7 @@ const { createOutboundQueue } = require('./outbound/queue');
 const { createHoldQueue } = require('./routing/holdQueue');
 const { createRouter } = require('./routing/autoDetect');
 const { startBaileys } = require('./baileys/connection');
+const { createMediaStore, isValidId } = require('./media/store');
 
 const log = pino({
   level: process.env.LOG_LEVEL || 'info',
@@ -22,6 +23,10 @@ function main() {
   initDb(config.dbPath);
   log.info({ dbPath: config.dbPath }, 'SQLite siap');
 
+  // 1b. Folder media bersama (dipakai juga oleh wa-api)
+  const mediaStore = createMediaStore(config.mediaDir);
+  log.info({ mediaDir: config.mediaDir }, 'Folder media siap');
+
   // 2. MQTT (broker existing di X200MA)
   const mqttClient = createMqttClient(config, log);
   const publishers = createPublishers(mqttClient);
@@ -32,7 +37,7 @@ function main() {
     perMinute: config.rateLimitPerMinute,
     warmupDailyLimit: config.warmupDailyLimit
   });
-  const outbound = createOutboundQueue({ config, publishers, limiter, log });
+  const outbound = createOutboundQueue({ config, publishers, limiter, log, mediaStore });
   // router <-> holdQueue saling memanggil; dirakit dengan closure.
   let hold = null;
   const router = createRouter({
@@ -64,6 +69,23 @@ function main() {
     return config.apps.includes(nama) && !config.isHiddenFromMenu(nama) ? nama : null;
   }
 
+  /**
+   * Validasi field `media` pada pesan keluar. Hanya ID berkas yang diterima
+   * (bukan path / URL): berkasnya harus sudah ada di MEDIA_DIR/outbound/.
+   * @returns {{type:string,id:string,mimetype:string|null,filename:string|null}|null}
+   */
+  function normalizeMedia(m) {
+    if (!m || typeof m !== 'object') return null;
+    if (m.type !== 'image' && m.type !== 'document') return null;
+    if (!isValidId(m.id)) return null;
+    return {
+      type: m.type,
+      id: m.id,
+      mimetype: typeof m.mimetype === 'string' ? m.mimetype : null,
+      filename: typeof m.filename === 'string' ? m.filename.slice(0, 200) : null
+    };
+  }
+
   // 4. Wiring MQTT -> gateway
   mqttClient.setHandlers({
     onOutbound(appName, payload) {
@@ -71,11 +93,13 @@ function main() {
         log.warn({ appName }, 'Outbound dari app tak terdaftar — diabaikan');
         return;
       }
-      if (!payload || !payload.to || !payload.text) {
+      const media = payload ? normalizeMedia(payload.media) : null;
+      const mediaInvalid = payload && payload.media != null && !media;
+      if (!payload || !payload.to || (!payload.text && !media) || mediaInvalid) {
         publishers.outboundAck(appName, {
           request_id: payload && payload.request_id,
           status: 'failed',
-          reason: 'invalid_payload'
+          reason: mediaInvalid ? 'invalid_media' : 'invalid_payload'
         });
         return;
       }
@@ -88,7 +112,8 @@ function main() {
         app: appName,
         sessionApp,
         to: payload.to,
-        text: payload.text,
+        text: payload.text || '',
+        media: media || undefined,
         request_id: payload.request_id,
         urgent: payload.urgent === true
       });
@@ -116,6 +141,7 @@ function main() {
     onQr: (qr) => publishers.qr(qr),
     onSocketReady: (sock) => outbound.setSocket(sock),
     onSocketDown: () => outbound.clearSocket(),
+    mediaStore,
     onMessage: (msg) => {
       router.handleInbound(msg).catch((err) =>
         log.error({ err: err.message }, 'handleInbound error')

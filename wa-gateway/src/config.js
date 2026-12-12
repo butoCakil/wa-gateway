@@ -98,6 +98,11 @@ module.exports = {
   showTyping: (process.env.SHOW_TYPING || '1') === '1',
   dbPath: process.env.DB_PATH || 'data/gateway.db',
   authDir: process.env.AUTH_DIR || 'auth_session',
+  // Folder media bersama dengan wa-api (inbound/ dan outbound/ di dalamnya).
+  mediaDir: process.env.MEDIA_DIR || '/home/ben/wa-media',
+  // Media masuk lebih besar dari ini tidak diunduh; app tetap diberi tahu
+  // (media.error = 'too_large') supaya bisa membalas pengguna.
+  mediaMaxBytes: intEnv('MEDIA_MAX_MB', 10) * 1024 * 1024,
   /**
    * App yang TIDAK ditampilkan di menu pilihan, tapi tetap terdaftar sehingga
    * bisa mengirim pesan keluar. Dipakai untuk jalur notifikasi satu arah
