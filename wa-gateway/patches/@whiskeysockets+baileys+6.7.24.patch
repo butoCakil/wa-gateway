@@ -1,0 +1,22 @@
+diff --git a/node_modules/@whiskeysockets/baileys/lib/Utils/validate-connection.js b/node_modules/@whiskeysockets/baileys/lib/Utils/validate-connection.js
+index ba7f9b4..622f4a1 100644
+--- a/node_modules/@whiskeysockets/baileys/lib/Utils/validate-connection.js
++++ b/node_modules/@whiskeysockets/baileys/lib/Utils/validate-connection.js
+@@ -13,7 +13,7 @@ const getUserAgent = (config) => {
+             secondary: config.version[1],
+             tertiary: config.version[2]
+         },
+-        platform: proto.ClientPayload.UserAgent.Platform.WEB,
++        platform: proto.ClientPayload.UserAgent.Platform.MACOS,
+         releaseChannel: proto.ClientPayload.UserAgent.ReleaseChannel.RELEASE,
+         osVersion: '0.1',
+         device: 'Desktop',
+@@ -29,7 +29,7 @@ const PLATFORM_MAP = {
+     Windows: proto.ClientPayload.WebInfo.WebSubPlatform.WIN32
+ };
+ const getWebInfo = (config) => {
+-    let webSubPlatform = proto.ClientPayload.WebInfo.WebSubPlatform.WEB_BROWSER;
++    let webSubPlatform = proto.ClientPayload.WebInfo.WebSubPlatform.MACOS_BROWSER;
+     if (config.syncFullHistory && PLATFORM_MAP[config.browser[0]]) {
+         webSubPlatform = PLATFORM_MAP[config.browser[0]];
+     }

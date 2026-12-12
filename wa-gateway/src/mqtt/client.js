@@ -4,7 +4,8 @@ const mqtt = require('mqtt');
  * Koneksi ke MQTT broker existing di X200MA.
  * Gateway subscribe:
  *   - wa/outbound/+        (permintaan kirim dari app)
- *   - wa/route/reply/+     (jawaban app atas routing query)
+ *   - wa/route/reply/#     (jawaban app atas routing query; app bersarang
+ *                           seperti api/superapp memakai 5 segmen, jadi `#`, bukan `+`)
  * LWT (last will): wa/gateway/status = offline (retained) — sesuai aturan monitoring bagian 7.
  */
 function createMqttClient(config, log) {
@@ -25,7 +26,7 @@ function createMqttClient(config, log) {
 
   client.on('connect', () => {
     log.info({ url: config.mqtt.url }, 'MQTT terhubung');
-    client.subscribe(['wa/outbound/+', 'wa/route/reply/+'], { qos: 1 }, (err) => {
+    client.subscribe(['wa/outbound/+', 'wa/route/reply/#'], { qos: 1 }, (err) => {
       if (err) log.error({ err }, 'Gagal subscribe topic outbound/route');
     });
   });
@@ -48,9 +49,10 @@ function createMqttClient(config, log) {
       if (handlers.onOutbound) handlers.onOutbound(parts[2], payload);
       return;
     }
-    // wa/route/reply/{app_name}
-    if (parts.length === 4 && parts[0] === 'wa' && parts[1] === 'route' && parts[2] === 'reply') {
-      if (handlers.onRouteReply) handlers.onRouteReply(parts[3], payload);
+    // wa/route/reply/{app_name}  atau  wa/route/reply/{app}/{id}  (mis. api/superapp).
+    // Nama app = semua segmen setelah `reply`, digabung kembali dengan '/'.
+    if (parts.length >= 4 && parts[0] === 'wa' && parts[1] === 'route' && parts[2] === 'reply') {
+      if (handlers.onRouteReply) handlers.onRouteReply(parts.slice(3).join('/'), payload);
     }
   });
 

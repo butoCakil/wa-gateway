@@ -6,6 +6,7 @@ const { createPublishers } = require('./mqtt/publishers');
 const { createSessionStore } = require('./routing/sessionStore');
 const { createLimiter } = require('./rateLimit/limiter');
 const { createOutboundQueue } = require('./outbound/queue');
+const { createHoldQueue } = require('./routing/holdQueue');
 const { createRouter } = require('./routing/autoDetect');
 const { startBaileys } = require('./baileys/connection');
 
@@ -32,13 +33,36 @@ function main() {
     warmupDailyLimit: config.warmupDailyLimit
   });
   const outbound = createOutboundQueue({ config, publishers, limiter, log });
+  // router <-> holdQueue saling memanggil; dirakit dengan closure.
+  let hold = null;
   const router = createRouter({
     config,
     publishers,
     sessionStore,
     sendSystemMessage: (to, text) => outbound.sendSystem(to, text),
+    getHold: () => hold,
     log
   });
+  hold = createHoldQueue({
+    config,
+    sessionStore,
+    outbound,
+    publishers,
+    isRecentlyForwarded: (jid, app) => router.recentlyForwarded(jid, app),
+    log
+  });
+  hold.start();
+
+  /**
+   * Identitas sesi pengirim. Semua klien wa-api memakai topik `api`, jadi wa-api
+   * menyertakan `client_id`; klien ber-webhook terdaftar sebagai `api/<id>`.
+   * Mengembalikan null bila tidak bisa dipetakan ke app yang bisa dituju
+   * (pesan lalu dikirim langsung, tanpa penahanan).
+   */
+  function resolveSessionApp(appName, clientId) {
+    const nama = clientId ? `${appName}/${clientId}` : appName;
+    return config.apps.includes(nama) && !config.isHiddenFromMenu(nama) ? nama : null;
+  }
 
   // 4. Wiring MQTT -> gateway
   mqttClient.setHandlers({
@@ -55,12 +79,21 @@ function main() {
         });
         return;
       }
-      outbound.enqueue({
+      const sessionApp = resolveSessionApp(appName, payload.client_id);
+      const jid = outbound.resolveJid(payload.to);
+      // Nomor baru: pembalas pertama mengklaim sesi (sebelum keputusan tahan).
+      if (jid && sessionApp) router.claimBroadcast(jid, sessionApp);
+
+      const hasil = hold.handlePush({
         app: appName,
+        sessionApp,
         to: payload.to,
         text: payload.text,
-        request_id: payload.request_id
+        request_id: payload.request_id,
+        urgent: payload.urgent === true
       });
+      // Pesan yang benar-benar dikirim = app sudah menjawab; batalkan pengawas "tanpa balasan".
+      if (jid && hasil === 'direct') router.noteAppResponded(jid);
     },
     onRouteReply(appName, payload) {
       router.handleRouteReply(appName, payload);

@@ -310,11 +310,47 @@ function buildPayload(msg, klien) {
   };
 }
 
+/** Cari pemilik nomor: cek daftar nomor tetap dulu, lalu route_check_url tiap klien.
+ *  Menutup celah lama: cariDenganNomor() di store.js cuma cek `numbers`, tidak
+ *  pernah cek route_check_url -- padahal itu jalur yang dipakai klien seperti
+ *  iot-platform yang sengaja `numbers`-nya kosong. */
+async function findOwnerByPhone(phone) {
+  const langsung = store.cariDenganNomor(phone);
+  if (langsung) return langsung;
+
+  const kandidat = store.aktif().filter((c) => c.route_check_url);
+  for (const c of kandidat) {
+    const cached = cacheGet(c.id, phone);
+    if (cached !== null) {
+      if (cached) return c;
+      continue;
+    }
+    try {
+      const res = await fetch(c.route_check_url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(c.webhook_token ? { Authorization: `Bearer ${c.webhook_token}` } : {})
+        },
+        body: JSON.stringify({ phone_number: phone }),
+        signal: AbortSignal.timeout(CFG.routeCheckTimeout)
+      });
+      const j = await res.json().catch(() => null);
+      const isUser = !!(j && j.is_user === true);
+      cacheSet(c.id, phone, isUser);
+      if (isUser) return c;
+    } catch (err) {
+      log.warn({ klien: c.id, err: err.message }, 'route_check klien gagal (findOwnerByPhone)');
+    }
+  }
+  return null;
+}
+
 // ---------- Inbound: teruskan ke webhook klien pemilik nomor ----------
 async function handleInbound(msg, klienId) {
   const klien = klienId
     ? store.aktif().find((c) => c.id === klienId)
-    : (msg.phone_number ? store.cariDenganNomor(msg.phone_number) : null);
+    : (msg.phone_number ? await findOwnerByPhone(msg.phone_number) : null);
   if (!klien) {
     log.warn({ phone: msg.phone_number }, 'Inbound tanpa klien pemilik — diabaikan');
     return;
@@ -357,7 +393,7 @@ function handleAck(p) {
   w.resolve(p);
 }
 
-function kirimLewatGateway(target, message) {
+function kirimLewatGateway(target, message, klienId, urgent) {
   return new Promise((resolve) => {
     const requestId = `api-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
     const timer = setTimeout(() => {
@@ -370,7 +406,12 @@ function kirimLewatGateway(target, message) {
     pendingAcks.set(requestId, { resolve, timer });
 
     client.publish(T.outbound, JSON.stringify({
-      to: String(target), text: String(message), request_id: requestId
+      to: String(target), text: String(message), request_id: requestId,
+      // Semua klien berbagi topik `api`; client_id memberi tahu gateway sesi
+      // mana yang mengirim (api/<id>) supaya push dari app non-aktif bisa ditahan.
+      client_id: klienId || null,
+      // urgent: true -> tidak ditahan gateway walau pengguna aktif di sesi lain
+      urgent: urgent === true
     }), { qos: 1 });
   });
 }
@@ -426,7 +467,7 @@ const server = http.createServer(async (req, res) => {
       if (!message) return jawab(400, { ok: false, error: 'message_kosong' });
       if (message.length > 4000) return jawab(400, { ok: false, error: 'message_terlalu_panjang', message: 'Maksimal 4000 karakter' });
 
-      const ack = await kirimLewatGateway(target, message);
+      const ack = await kirimLewatGateway(target, message, klien.id, body.urgent === true);
       const terkirim = ack.status === 'sent' || ack.status === 'queued';
 
       if (!terkirim) {

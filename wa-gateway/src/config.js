@@ -1,4 +1,5 @@
-require('dotenv').config();
+// override: true -> nilai di .env menang atas env lama yang tersangkut di PM2
+require('dotenv').config({ override: true });
 
 function required(name) {
   const v = process.env[name];
@@ -28,6 +29,16 @@ if (apps.length === 0) {
 const menuHiddenApps = (process.env.MENU_HIDDEN_APPS || '')
   .split(',').map((x) => x.trim()).filter(Boolean);
 
+// Pola pesan yang MENGKLAIM sebuah app, apa pun sesi aktifnya (mis. kode registrasi).
+// Contoh: ROUTE_PATTERNS_JSON={"api/superapp":"^\\s*TE-\\d{6}"}
+let routePatterns = [];
+try {
+  const raw = JSON.parse(process.env.ROUTE_PATTERNS_JSON || '{}');
+  routePatterns = Object.entries(raw).map(([app, src]) => ({ app, re: new RegExp(src, 'i') }));
+} catch (err) {
+  console.warn(`[config] ROUTE_PATTERNS_JSON tidak valid (${err.message}) — pola klaim dinonaktifkan.`);
+}
+
 let appLabels = {};
 try {
   appLabels = JSON.parse(process.env.APP_LABELS_JSON || '{}');
@@ -48,7 +59,27 @@ module.exports = {
   warmupDailyLimit: intEnv('WARMUP_DAILY_LIMIT', 50),
   sendDelayMinMs: intEnv('SEND_DELAY_MIN_MS', 1000),
   sendDelayMaxMs: intEnv('SEND_DELAY_MAX_MS', 3000),
-  sessionTtlMinutes: intEnv('SESSION_TTL_MINUTES', 30),
+  // 0 = sesi menetap (tidak kedaluwarsa). Berpindah hanya lewat /app, pola klaim,
+  // atau antrean pesan tertahan dari app lain setelah sesi dianggap tidak aktif.
+  sessionTtlMinutes: intEnv('SESSION_TTL_MINUTES', 0),
+  // Sesi dianggap tidak aktif bila tidak ada pesan user ke app aktif dan
+  // tidak ada pesan dari app aktif ke user selama sekian menit.
+  sessionIdleMinutes: intEnv('SESSION_IDLE_MINUTES', 10),
+  // Pesan dari app non-aktif ditahan selama user masih aktif. Setelah sekian
+  // menit tertahan, user diberi pilihan 1 (buka sekarang) / 2 (tunda).
+  holdNoticeMinutes: intEnv('HOLD_NOTICE_MINUTES', 5),
+  // Pengaman: tertahan lebih lama dari ini dikirim juga (berlabel app, tanpa pindah sesi).
+  holdMaxMinutes: intEnv('HOLD_MAX_MINUTES', 1440),
+  holdTickSeconds: intEnv('HOLD_TICK_SECONDS', 30),
+  // Pesan user tanpa balasan app dalam sekian detik -> menu /app (0 = nonaktif).
+  replyWaitSeconds: intEnv('REPLY_WAIT_SECONDS', 15),
+  // Nomor baru: pembalas pertama dalam jendela ini menjadi sesi.
+  broadcastClaimSeconds: intEnv('BROADCAST_CLAIM_SECONDS', 45),
+  // Balasan app dalam jendela ini sejak pesan user diteruskan dianggap BALASAN
+  // (bukan push) sehingga tidak ditahan.
+  replyWindowMinutes: intEnv('REPLY_WINDOW_MINUTES', 10),
+  routePatterns,
+  accountId: process.env.ACCOUNT_ID || 'default',
   // TTL menu pilihan aplikasi — sengaja LEBIH PENDEK dari session TTL,
   // supaya user tidak terjebak lama di prompt yang mungkin tidak ia pahami.
   menuTtlMinutes: intEnv('MENU_TTL_MINUTES', 10),
@@ -74,6 +105,13 @@ module.exports = {
    */
   isHiddenFromMenu(app) {
     return menuHiddenApps.includes(app);
+  },
+
+  /** App yang pola klaimnya cocok dengan teks (null bila tidak ada). */
+  matchRoutePattern(text) {
+    const t = String(text || '');
+    const hit = routePatterns.find((p) => p.re.test(t));
+    return hit ? hit.app : null;
   },
 
   appLabel(app) {

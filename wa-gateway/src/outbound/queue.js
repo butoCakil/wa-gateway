@@ -47,13 +47,23 @@ function createOutboundQueue({ config, publishers, limiter, log }) {
   }
 
   function enqueue(item) {
-    // item: { app?, to, text, request_id?, system? }
+    // item: { app?, to, text, request_id?, system?, onDone?(status) }
     queue.push({ ...item, attempts: item.attempts || 0 });
     kick();
   }
 
   function sendSystem(to, text) {
     enqueue({ to, text, system: true });
+  }
+
+  /** Panggil item.onDone(status) bila ada: 'sent' atau 'failed:<alasan>'. */
+  function done(item, status) {
+    if (typeof item.onDone !== 'function') return;
+    try {
+      item.onDone(status);
+    } catch (err) {
+      log.error({ err: err.message }, 'onDone error');
+    }
   }
 
   function ack(item, status, reason) {
@@ -98,6 +108,7 @@ function createOutboundQueue({ config, publishers, limiter, log }) {
       const jid = toJid(item.to);
       if (!jid) {
         ack(item, 'failed', 'invalid_destination');
+        done(item, 'failed:invalid_destination');
         continue;
       }
 
@@ -120,6 +131,7 @@ function createOutboundQueue({ config, publishers, limiter, log }) {
           status: `failed:${check.reason}`
         });
         ack(item, 'failed', check.reason);
+        done(item, `failed:${check.reason}`);
         log.warn({ to: jid, app: item.app, reason: check.reason }, 'Outbound ditolak');
         continue;
       }
@@ -151,6 +163,7 @@ function createOutboundQueue({ config, publishers, limiter, log }) {
         });
         ack(item, 'sent');
         log.info({ to: jid, app: item.app || 'gateway' }, 'Pesan terkirim');
+        done(item, 'sent');
       } catch (err) {
         if (config.showTyping) {
           // Hentikan status "mengetik" yang menggantung kalau pengiriman gagal.
@@ -164,11 +177,12 @@ function createOutboundQueue({ config, publishers, limiter, log }) {
         });
         ack(item, 'failed', 'send_error');
         log.error({ to: jid, err: err.message }, 'Gagal kirim pesan');
+        done(item, 'failed:send_error');
       }
     }
   }
 
-  return { setSocket, clearSocket, enqueue, sendSystem };
+  return { setSocket, clearSocket, enqueue, sendSystem, resolveJid: toJid };
 }
 
 module.exports = { createOutboundQueue };
