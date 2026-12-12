@@ -240,6 +240,11 @@ Format `fonnte_like` menambahkan `type` (`image`/`document`), `url`, `filename`,
 (kitaCatat `webhook/receive.php`, AdaptLearn `api/wa_webhook.php`) tidak berubah
 perilakunya sampai sengaja diubah.
 
+Sejak Des 2026 format `fonnte_like` juga membawa `message_id` (ID pesan WhatsApp,
+untuk anti-duplikat) dan `timestamp` (ISO 8601) di **semua** pesan, serta `size`
+(byte) pada pesan media. Field ini tidak ada di Fonnte asli; aplikasi lama
+mengabaikannya.
+
 `media.error` (atau `media_error` di `fonnte_like`) bernilai `too_large` bila berkas
 melebihi batas, atau `download_failed` bila gateway gagal mengunduhnya dari
 WhatsApp. Pada kedua kasus `url` bernilai `null`. Balas pengguna dengan pesan yang

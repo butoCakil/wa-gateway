@@ -331,7 +331,12 @@ function buildPayload(msg, klien) {
       // Aplikasi lama mengabaikan type selain 'text', jadi media tidak
       // mengubah perilakunya sampai aplikasi itu sengaja diubah.
       type: tipe,
-      isgroup: false
+      isgroup: false,
+      // Tambahan di luar format Fonnte (Des 2026, untuk kitaCatat AI):
+      // message_id = anti-duplikat, timestamp = waktu pesan (ISO 8601).
+      // Aplikasi lama mengabaikan field yang tidak dikenalnya.
+      message_id: msg.message_id || null,
+      timestamp: msg.timestamp || null
     };
     if (m) {
       // Nama field mengikuti payload media Fonnte: url, filename, extension.
@@ -339,6 +344,7 @@ function buildPayload(msg, klien) {
       p.filename = m.filename || (m.id || '');
       p.extension = m.id ? m.id.split('.').pop() : null;
       p.mimetype = m.mimetype || null;
+      p.size = m.size ?? null; // byte; null bila gateway tidak tahu ukurannya
       if (m.error) p.media_error = m.error;
     }
     return p;
