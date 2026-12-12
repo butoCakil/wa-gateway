@@ -112,6 +112,10 @@ function createRouter({ config, publishers, sessionStore, sendSystemMessage, get
   /** Tahan pesan sampai ada balasan dari app; kalau tidak, kirim menu setelah jeda. */
   function armReply(from, msg) {
     if (replyWaitMs <= 0) return;
+    // Pesan media (foto/dokumen) tidak diawasi: banyak app belum menangani media
+    // dan sengaja tidak membalas, sehingga menu "belum mendapat balasan" hanya
+    // membingungkan pengguna.
+    if (msg && msg.media) return;
     const existing = awaitingReply.get(from);
     if (existing) {
       if (existing.messages.length < MAX_HELD_MESSAGES) existing.messages.push(msg);
