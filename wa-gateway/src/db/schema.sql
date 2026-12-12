@@ -39,3 +39,25 @@ CREATE TABLE IF NOT EXISTS identity_map (
 CREATE INDEX IF NOT EXISTS idx_message_log_phone_dir ON message_log(phone_number, direction);
 CREATE INDEX IF NOT EXISTS idx_message_log_created ON message_log(created_at);
 CREATE INDEX IF NOT EXISTS idx_identity_map_phone ON identity_map(real_phone);
+
+-- Antrean pesan tertahan (durable, bertahan saat restart).
+-- `session_app` = app asal pesan (mis. api/superapp). `account_id` disiapkan
+-- sejak awal untuk Fase 6 (multi-nomor WhatsApp).
+CREATE TABLE IF NOT EXISTS held_messages (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  account_id TEXT NOT NULL DEFAULT 'default',
+  lid TEXT NOT NULL,                 -- tujuan (LID/JID)
+  session_app TEXT NOT NULL,
+  from_app TEXT,                     -- topik pengirim (api, dll) untuk ack
+  text TEXT NOT NULL,
+  attempts INTEGER DEFAULT 0,
+  notice_sent_at DATETIME,
+  snoozed INTEGER DEFAULT 0,
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_held_lid ON held_messages(account_id, lid);
+
+-- Kolom tambahan Des 2026 (media) TIDAK ditulis di sini, melainkan di
+-- migrate() pada db/connection.js, supaya database lama ikut mendapatkannya:
+--   message_log.media_type    TEXT  (null = teks, 'image', 'document')
+--   held_messages.media_json  TEXT  (JSON {type,id,mimetype,filename} atau null)

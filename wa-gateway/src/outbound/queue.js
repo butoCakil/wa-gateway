@@ -9,8 +9,13 @@ const { lookupLid } = require('../db/identityMap');
  *
  * Status ack: sent | failed | queued (sesuai desain bagian 4).
  * 'queued' dikirim saat kena rate limit per-nomor dan pesan di-retry otomatis.
+ *
+ * Media (Des 2026): item boleh membawa `media: {type:'image'|'document', id,
+ * mimetype, filename}`. `id` adalah berkas di MEDIA_DIR/outbound/ (ditulis
+ * wa-api); `text` dipakai sebagai caption. Media melewati jeda, rate limit,
+ * dan batas harian yang sama dengan teks.
  */
-function createOutboundQueue({ config, publishers, limiter, log }) {
+function createOutboundQueue({ config, publishers, limiter, log, mediaStore }) {
   let sock = null;
   const queue = [];
   let running = false;
@@ -47,13 +52,23 @@ function createOutboundQueue({ config, publishers, limiter, log }) {
   }
 
   function enqueue(item) {
-    // item: { app?, to, text, request_id?, system? }
+    // item: { app?, to, text, media?, request_id?, system?, onDone?(status) }
     queue.push({ ...item, attempts: item.attempts || 0 });
     kick();
   }
 
   function sendSystem(to, text) {
     enqueue({ to, text, system: true });
+  }
+
+  /** Panggil item.onDone(status) bila ada: 'sent' atau 'failed:<alasan>'. */
+  function done(item, status) {
+    if (typeof item.onDone !== 'function') return;
+    try {
+      item.onDone(status);
+    } catch (err) {
+      log.error({ err: err.message }, 'onDone error');
+    }
   }
 
   function ack(item, status, reason) {
@@ -98,8 +113,31 @@ function createOutboundQueue({ config, publishers, limiter, log }) {
       const jid = toJid(item.to);
       if (!jid) {
         ack(item, 'failed', 'invalid_destination');
+        done(item, 'failed:invalid_destination');
         continue;
       }
+
+      // Media: pastikan berkasnya ada SEBELUM memakai jatah rate limit.
+      let content;
+      if (item.media) {
+        content = buildMediaContent(item);
+        if (!content) {
+          logMessage({
+            direction: 'outbound',
+            phone: jid,
+            app: item.app || 'gateway',
+            status: 'failed:media_missing',
+            mediaType: item.media.type
+          });
+          ack(item, 'failed', 'media_missing');
+          done(item, 'failed:media_missing');
+          log.warn({ to: jid, app: item.app, media: item.media.id }, 'Berkas media tidak ditemukan');
+          continue;
+        }
+      } else {
+        content = { text: String(item.text || '') };
+      }
+      const mediaType = item.media ? item.media.type : null;
 
       const check = limiter.checkOutbound(jid, { bypassPerNumber: !!item.system });
       if (!check.allowed) {
@@ -117,9 +155,11 @@ function createOutboundQueue({ config, publishers, limiter, log }) {
           direction: 'outbound',
           phone: jid,
           app: item.app || 'gateway',
-          status: `failed:${check.reason}`
+          status: `failed:${check.reason}`,
+          mediaType
         });
         ack(item, 'failed', check.reason);
+        done(item, `failed:${check.reason}`);
         log.warn({ to: jid, app: item.app, reason: check.reason }, 'Outbound ditolak');
         continue;
       }
@@ -142,15 +182,17 @@ function createOutboundQueue({ config, publishers, limiter, log }) {
       await sleep(delay);
 
       try {
-        await sock.sendMessage(jid, { text: String(item.text || '') });
+        await sock.sendMessage(jid, content);
         logMessage({
           direction: 'outbound',
           phone: jid,
           app: item.app || 'gateway',
-          status: 'sent'
+          status: 'sent',
+          mediaType
         });
         ack(item, 'sent');
-        log.info({ to: jid, app: item.app || 'gateway' }, 'Pesan terkirim');
+        log.info({ to: jid, app: item.app || 'gateway', mediaType }, 'Pesan terkirim');
+        done(item, 'sent');
       } catch (err) {
         if (config.showTyping) {
           // Hentikan status "mengetik" yang menggantung kalau pengiriman gagal.
@@ -160,15 +202,40 @@ function createOutboundQueue({ config, publishers, limiter, log }) {
           direction: 'outbound',
           phone: jid,
           app: item.app || 'gateway',
-          status: 'failed:send_error'
+          status: 'failed:send_error',
+          mediaType
         });
         ack(item, 'failed', 'send_error');
         log.error({ to: jid, err: err.message }, 'Gagal kirim pesan');
+        done(item, 'failed:send_error');
       }
     }
   }
 
-  return { setSocket, clearSocket, enqueue, sendSystem };
+  /**
+   * Susun konten Baileys untuk media. Baileys membaca berkas lokal lewat
+   * `{ url: path }`. Mengembalikan null bila berkas tidak ada / ID tidak valid.
+   */
+  function buildMediaContent(item) {
+    const m = item.media;
+    const p = mediaStore && mediaStore.outboundPath(m.id);
+    if (!p) return null;
+    const caption = item.text ? String(item.text) : undefined;
+    if (m.type === 'image') {
+      return { image: { url: p }, caption, mimetype: m.mimetype || undefined };
+    }
+    if (m.type === 'document') {
+      return {
+        document: { url: p },
+        mimetype: m.mimetype || 'application/octet-stream',
+        fileName: m.filename || m.id,
+        caption
+      };
+    }
+    return null;
+  }
+
+  return { setSocket, clearSocket, enqueue, sendSystem, resolveJid: toJid };
 }
 
 module.exports = { createOutboundQueue };

@@ -14,7 +14,7 @@ const { registerMessageHandler } = require('./handlers');
  * - Reconnect otomatis dengan backoff, KECUALI saat loggedOut (harus scan ulang)
  * - Setiap perubahan state dipublish ke wa/gateway/status via onStatus()
  */
-function startBaileys({ config, log, onStatus, onSocketReady, onSocketDown, onMessage, onQr }) {
+function startBaileys({ config, log, onStatus, onSocketReady, onSocketDown, onMessage, onQr, mediaStore }) {
   let reconnectDelay = 5000;
   const MAX_RECONNECT_DELAY = 60000;
   let stopped = false;
@@ -78,7 +78,13 @@ function startBaileys({ config, log, onStatus, onSocketReady, onSocketDown, onMe
       }
     });
 
-    registerMessageHandler(sock, { onMessage, log, markAsRead: config.markAsRead });
+    registerMessageHandler(sock, {
+      onMessage,
+      log,
+      markAsRead: config.markAsRead,
+      mediaStore,
+      mediaMaxBytes: config.mediaMaxBytes
+    });
     return sock;
   }
 

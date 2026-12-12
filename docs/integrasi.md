@@ -144,6 +144,127 @@ async function kirimWA(target, message) {
 > Panduan yang sama — dengan URL dan token asli sudah terisi — juga ada di halaman
 > **Integrasi** pada panel.
 
+### Media: foto dan dokumen (Des 2026)
+
+wa-api bisa mengirim dan menerima **foto** (jpg, png, webp) dan **dokumen**
+(pdf, doc/docx, xls/xlsx, ppt/pptx, odt, ods, txt, csv, zip, rar). Batasnya
+10 MB per berkas (`MEDIA_MAX_MB`). Berkas disimpan di `MEDIA_DIR` (bawaan
+`/home/ben/wa-media/`) dan **dihapus otomatis setelah 7 hari**
+(`MEDIA_RETENTION_DAYS`), jadi aplikasi yang perlu menyimpan berkas harus
+mengunduhnya sendiri. Video, audio, stiker, dan pesan sekali-lihat belum didukung.
+
+Media melewati antrean yang sama dengan teks: jeda acak, rate limit, batas harian,
+syarat `no_inbound_history`, dan penahanan pesan (hold queue) tetap berlaku.
+
+#### Mengirim: `POST /send-media`
+
+Token sama dengan `/send`. Ada dua cara.
+
+**a. Unggah berkas** (`multipart/form-data`): field `target`, `caption` (opsional),
+`as_document` (opsional, `true` = kirim foto sebagai dokumen tanpa kompresi),
+`urgent` (opsional), dan berkas di field `file`.
+
+```bash
+curl -X POST https://waapi.simbiot.id/send-media \
+  -H "Authorization: Bearer $WA_API_TOKEN" \
+  -F target=6281234567890 -F caption="Struk bulan ini" -F file=@struk.jpg
+```
+
+**b. Dari URL** (`application/json`): `{target, caption?, media_url, filename?, as_document?, urgent?}`.
+wa-api yang mengunduh berkasnya (maks. 30 detik, http/https saja). URL yang
+menunjuk ke alamat lokal/privat (termasuk IP Tailscale) ditolak.
+
+```php
+function kirimMediaWA($target, $pathBerkas, $caption = '') {
+    $ch = curl_init('https://waapi.simbiot.id/send-media');
+    curl_setopt_array($ch, [
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_POST           => true,
+        CURLOPT_POSTFIELDS     => [
+            'target'  => $target,
+            'caption' => $caption,
+            'file'    => new CURLFile($pathBerkas),
+        ],
+        CURLOPT_HTTPHEADER     => ['Authorization: Bearer ' . WA_API_TOKEN],
+        CURLOPT_TIMEOUT        => 60,
+    ]);
+    $resp = curl_exec($ch);
+    curl_close($ch);
+    return json_decode($resp, true);
+}
+```
+
+Jawabannya sama dengan `/send`, ditambah kode berikut:
+
+| Kode | `error` | Arti |
+|---|---|---|
+| 400 | `tipe_tidak_didukung` | Ekstensi/tipe berkas tidak ada di daftar |
+| 400 | `file_kosong` / `media_kosong` | Tidak ada berkas atau `media_url` |
+| 400 | `media_url_tidak_valid` / `media_url_ditolak` | URL salah, bukan http(s), atau menunjuk alamat privat |
+| 413 | `file_terlalu_besar` | Melebihi `MEDIA_MAX_MB` |
+| 422 | `media_url_gagal` | URL tidak bisa diunduh |
+
+Foto dikenali dari **isi** berkas, bukan dari namanya. Berkas lain dikirim sebagai
+dokumen dengan nama berkas aslinya.
+
+#### Menerima: webhook
+
+Pesan dengan foto/dokumen tetap dikirim ke webhook yang sama. `message` berisi
+caption (string kosong bila tanpa caption).
+
+Format `generic`:
+
+```json
+{
+  "from": "100055591735530@lid",
+  "phone_number": "6281234567890",
+  "name": "Nama Pengirim",
+  "message": "tugas bab 3",
+  "message_id": "ABC...",
+  "timestamp": "2026-12-12T04:12:00.000Z",
+  "type": "document",
+  "media": {
+    "url": "https://waapi.simbiot.id/media/9f2c...e1.pdf",
+    "mimetype": "application/pdf",
+    "filename": "tugas.pdf",
+    "size": 183422,
+    "error": null
+  }
+}
+```
+
+Pesan teks biasa kini juga membawa `"type": "text"` dan `"media": null`.
+
+Format `fonnte_like` menambahkan `type` (`image`/`document`), `url`, `filename`,
+`extension`, dan `mimetype`. Aplikasi lama yang menolak `type !== 'text'`
+(kitaCatat `webhook/receive.php`, AdaptLearn `api/wa_webhook.php`) tidak berubah
+perilakunya sampai sengaja diubah.
+
+`media.error` (atau `media_error` di `fonnte_like`) bernilai `too_large` bila berkas
+melebihi batas, atau `download_failed` bila gateway gagal mengunduhnya dari
+WhatsApp. Pada kedua kasus `url` bernilai `null`. Balas pengguna dengan pesan yang
+sesuai.
+
+#### Mengunduh: `GET /media/:id`
+
+**Wajib** header `Authorization: Bearer <token aplikasi>`, yaitu token yang sama
+dengan `/send`. Tanpa token jawabannya 401, dan berkas yang sudah lewat masa simpan
+memberi 404.
+
+```php
+$ch = curl_init($data['url']);   // fonnte_like; generic: $data['media']['url']
+curl_setopt_array($ch, [
+    CURLOPT_RETURNTRANSFER => true,
+    CURLOPT_HTTPHEADER     => ['Authorization: Bearer ' . WA_API_TOKEN],
+    CURLOPT_TIMEOUT        => 60,
+]);
+$isi = curl_exec($ch);
+```
+
+Alamat dasar `url` diatur lewat `MEDIA_PUBLIC_BASE_URL` (bawaan
+`https://waapi.simbiot.id`). Aplikasi yang memakai Tailscale bisa diberi field
+`"media_base_url": "http://100.73.93.74:8093"` di `clients.json`.
+
 ---
 
 ## Pola 2: Bridge khusus

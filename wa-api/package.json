@@ -9,6 +9,7 @@
   },
   "dependencies": {
     "aedes": "^0.51.3",
+    "busboy": "^1.6.0",
     "dotenv": "^17.4.2",
     "mqtt": "^5.15.2",
     "pino": "^10.3.1",

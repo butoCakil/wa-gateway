@@ -3,37 +3,74 @@ const { logMessage } = require('../db/messageLog');
 const { rememberIdentity, lookupPhone } = require('../db/identityMap');
 
 /**
- * Auto-detect flow — implementasi desain bagian 5, dengan dua penyesuaian
- * hasil pengujian nyata di X200MA (Agu 2026):
+ * Auto-detect flow — implementasi desain bagian 5, dengan penyesuaian hasil
+ * pengujian nyata (Agu 2026) dan revisi routing multi-layanan (Nov 2026).
  *
  * A. PENANGANAN LID
  *    WhatsApp mengirim `key.remoteJid` berformat LID yang menyembunyikan nomor.
  *    Setiap payload ke app menyertakan DUA identifier:
  *      - `from`         : LID/JID — identifier teknis, WAJIB dipakai app saat membalas
- *      - `phone_number` : nomor telepon asli (digit) atau null — untuk app
- *                         mencocokkan dengan database user-nya
- *    Kalau `senderPn` tidak ada di pesan saat ini, nomor diambil dari identity_map
- *    (hasil pencatatan pesan sebelumnya dari LID yang sama).
+ *      - `phone_number` : nomor telepon asli (digit) atau null
  *
  * B. MENU PILIHAN TIDAK BOLEH MENJEBAK USER
- *    Menu punya TTL sendiri (default 10 menit, lebih pendek dari session TTL)
- *    dan dibatalkan otomatis setelah N jawaban tidak valid (default 3).
- *    Saat menu batal/kedaluwarsa, pesan user diproses sebagai pesan baru —
- *    bukan terus-menerus dijawab "Pilihan tidak dikenali".
+ *    Menu punya TTL sendiri dan dibatalkan setelah N jawaban tidak valid.
  *
- * Alur:
- *  1. Publish raw ke wa/inbound/raw
- *  2. Cek session aktif (TTL 30 menit) -> route langsung
- *  3. Query semua app terdaftar via wa/route/query/{app}
- *  4. Timeout 2 detik: 1 app "iya" -> route; 0 atau >1 -> menu pilihan ke user
- *  5. Pilihan user disimpan sebagai session aktif
+ * C. [REVISI NOV 2026] SESI MENETAP
+ *    Sesi tidak kedaluwarsa (SESSION_TTL_MINUTES=0). Sesi berpindah bila:
+ *      1. pengguna mengetik /app,
+ *      2. pesan pengguna cocok pola klaim (ROUTE_PATTERNS_JSON, mis. kode
+ *         registrasi superApp `TE-123456`) -> langsung ke app itu, atau
+ *      3. app lain mengirim pesan dan sesi sekarang sudah tidak aktif
+ *         (lihat holdQueue.js — pesan ditahan, tidak pernah dibuang).
  *
- * Catatan: state menu (pendingChoices) in-memory — kalau gateway restart saat
- * user belum memilih, user cukup kirim pesan lagi.
+ * D. [REVISI NOV 2026] PESAN TANPA BALASAN
+ *    Pesan yang diteruskan ke app ditahan di `awaitingReply`. Bila tidak ada
+ *    pesan keluar dari app terkait dalam REPLY_WAIT_SECONDS, menu /app dikirim.
+ *    Pesan yang ditahan diteruskan otomatis setelah pengguna memilih app.
+ *
+ * E. [REVISI NOV 2026] NOMOR BARU (tidak dikenali app mana pun)
+ *    Pesan diteruskan ke SEMUA app yang bisa menerima. App pertama yang
+ *    mengirim balasan dalam BROADCAST_CLAIM_SECONDS menjadi sesinya.
+ *
+ * Catatan: state menu / awaitingReply / broadcasts in-memory — kalau gateway
+ * restart, pengguna cukup mengirim pesan lagi.
  */
-function createRouter({ config, publishers, sessionStore, sendSystemMessage, log }) {
-  const pendingQueries = new Map(); // request_id -> { phone, message, yes:[], answered:Set, timer }
-  const pendingChoices = new Map(); // from(LID) -> { apps:[], message, expiresAt, invalidCount }
+function createRouter({ config, publishers, sessionStore, sendSystemMessage, getHold, log }) {
+  const pendingQueries = new Map(); // request_id -> { phone, message, yes:[], queried:Set, answered:Set, timer }
+  const pendingChoices = new Map(); // from(LID) -> { apps:[], messages:[], expiresAt, invalidCount, noRearm }
+  const awaitingReply = new Map();  // from(LID) -> { messages:[], timer }
+  const broadcasts = new Map();     // from(LID) -> { until, claimed }
+  const forwardedAt = new Map();    // from(LID) -> Map(app -> epoch ms terakhir diteruskan)
+
+  const replyWaitMs = Math.round((config.replyWaitSeconds || 0) * 1000);
+  const broadcastClaimMs = Math.round((config.broadcastClaimSeconds || 0) * 1000);
+  const MAX_HELD_MESSAGES = 5;
+  const replyWindowMs = config.replyWindowMinutes * 60 * 1000;
+
+  const hold = () => (getHold ? getHold() : null);
+
+  function markForwarded(from, app) {
+    let m = forwardedAt.get(from);
+    if (!m) {
+      m = new Map();
+      forwardedAt.set(from, m);
+    }
+    m.set(app, Date.now());
+  }
+
+  /** Apakah pesan dari `app` ke `from` kemungkinan BALASAN (pesan pengguna baru diteruskan ke app itu)? */
+  function recentlyForwarded(from, app) {
+    const m = forwardedAt.get(from);
+    const t = m && m.get(app);
+    return !!t && Date.now() - t < replyWindowMs;
+  }
+
+  /** Teruskan pesan pengguna ke sebuah app, catat sebagai kandidat balasan, dan pasang pengawas balasan. */
+  function forward(app, msg, { arm = true } = {}) {
+    publishers.inboundApp(app, msg);
+    markForwarded(msg.from, app);
+    if (arm) armReply(msg.from, msg);
+  }
 
   function menuText(apps, judul) {
     const lines = apps.map((a, i) => `${i + 1}) ${config.appLabel(a)}`).join('\n');
@@ -42,28 +79,23 @@ function createRouter({ config, publishers, sessionStore, sendSystemMessage, log
   }
 
   /**
-   * Perintah untuk berpindah aplikasi.
-   *
-   * Memakai awalan garis miring, BUKAN kata biasa seperti "menu" atau "ganti",
-   * karena kata biasa bisa bentrok dengan perintah aplikasi: kitaCatat memakai
-   * teks natural ("Bensin 50rb", "NS", "rekap"), AdaptLearn memakai "menu" dan
-   * "batal". Tidak ada aplikasi yang memakai awalan "/", jadi aman.
+   * Perintah untuk berpindah aplikasi. Awalan garis miring dipilih karena tidak
+   * dipakai aplikasi mana pun (kitaCatat: teks natural; AdaptLearn: "menu", "batal").
    */
   const SWITCH_COMMANDS = ['/app', '/aplikasi', '/ganti'];
 
-  /** Daftar app yang layak ditawarkan ke pengguna (tidak termasuk yang disembunyikan). */
+  /** Daftar app yang layak ditawarkan / dituju (tidak termasuk yang disembunyikan, mis. `api`). */
   function appsTampil(daftar) {
     return daftar.filter((a) => !config.isHiddenFromMenu(a));
   }
+
+  const routable = () => appsTampil(config.apps);
 
   function isSwitchCommand(text) {
     return SWITCH_COMMANDS.includes(String(text || '').trim().toLowerCase());
   }
 
-  /**
-   * Lengkapi phone_number: pakai dari pesan kalau ada, kalau tidak ambil dari
-   * identity_map. Sekaligus catat pemetaan LID->nomor untuk kebutuhan nanti.
-   */
+  /** Lengkapi phone_number dari identity_map bila pesan tidak membawanya. */
   function enrich(msg) {
     let phone = msg.phone_number || null;
     if (phone) {
@@ -75,14 +107,88 @@ function createRouter({ config, publishers, sessionStore, sendSystemMessage, log
     return { ...msg, phone_number: phone };
   }
 
+  // ---------- D. Pesan tanpa balasan ----------
+
+  /** Tahan pesan sampai ada balasan dari app; kalau tidak, kirim menu setelah jeda. */
+  function armReply(from, msg) {
+    if (replyWaitMs <= 0) return;
+    const existing = awaitingReply.get(from);
+    if (existing) {
+      if (existing.messages.length < MAX_HELD_MESSAGES) existing.messages.push(msg);
+      return;
+    }
+    const entry = { messages: [msg], timer: null };
+    entry.timer = setTimeout(() => {
+      onNoReply(from).catch((err) => log.error({ err: err.message }, 'onNoReply error'));
+    }, replyWaitMs);
+    awaitingReply.set(from, entry);
+  }
+
+  function clearAwaiting(from) {
+    const e = awaitingReply.get(from);
+    if (e) {
+      clearTimeout(e.timer);
+      awaitingReply.delete(from);
+    }
+  }
+
+  /** Dipanggil index.js saat sebuah app menjawab pengguna ini (pesan keluar masuk antrian). */
+  function noteAppResponded(from) {
+    clearAwaiting(from);
+  }
+
+  async function onNoReply(from) {
+    const e = awaitingReply.get(from);
+    if (!e) return;
+    awaitingReply.delete(from);
+    if (pendingChoices.has(from)) return; // sudah ada menu yang menunggu jawaban
+
+    const apps = routable();
+    if (apps.length < 2) return; // tidak ada pilihan lain untuk ditawarkan
+
+    pendingChoices.set(from, {
+      apps,
+      messages: e.messages,
+      expiresAt: Date.now() + config.menuTtlMinutes * 60 * 1000,
+      invalidCount: 0,
+      noRearm: true // pesan yang diteruskan setelah menu ini tidak memicu menu lagi
+    });
+    log.info({ from, held: e.messages.length }, 'Tidak ada balasan — kirim menu pilihan aplikasi');
+    await sendSystemMessage(
+      from,
+      menuText(apps, 'Pesan Anda belum mendapat balasan. Pesan ini untuk aplikasi apa?')
+    );
+  }
+
+  // ---------- E. Klaim sesi oleh pembalas pertama (nomor baru) ----------
+
+  /**
+   * Dipanggil index.js SEBELUM pesan keluar dari sebuah app diproses holdQueue.
+   * Selama jendela nomor baru, app pertama yang membalas menjadi sesi.
+   * @returns {boolean} true bila app ini baru saja mengklaim sesi
+   */
+  function claimBroadcast(jid, app) {
+    const b = broadcasts.get(jid);
+    if (!b) return false;
+    if (Date.now() > b.until) {
+      broadcasts.delete(jid);
+      return false;
+    }
+    if (b.claimed) return false;
+    b.claimed = app;
+    sessionStore.setActiveApp(jid, app);
+    log.info({ jid, app }, 'Sesi diklaim pembalas pertama (nomor baru)');
+    return true;
+  }
+
+  // ---------- Menu pilihan ----------
+
   /**
    * Tangani pesan saat ada menu yang menunggu jawaban.
-   * @returns {Promise<boolean>} true kalau pesan sudah tertangani (selesai),
-   *          false kalau menu batal/kedaluwarsa dan pemanggil harus lanjut
-   *          memproses pesan ini sebagai pesan baru.
+   * @returns {Promise<boolean>} true = sudah tertangani; false = menu batal/kedaluwarsa,
+   *          pemanggil lanjut memproses pesan ini sebagai pesan baru.
    */
   async function handlePendingChoice(msg, choice) {
-    // Kedaluwarsa -> buang menu, proses sebagai pesan baru
     if (Date.now() > choice.expiresAt) {
       pendingChoices.delete(msg.from);
       log.debug({ from: msg.from }, 'Menu kedaluwarsa — pesan diproses sebagai pesan baru');
@@ -96,20 +202,25 @@ function createRouter({ config, publishers, sessionStore, sendSystemMessage, log
       const app = choice.apps[n - 1];
       pendingChoices.delete(msg.from);
       sessionStore.setActiveApp(msg.from, app);
-      // Teruskan pesan ASLI yang memicu menu. Bisa null bila menu muncul karena
-      // pengguna sendiri meminta pindah aplikasi — tidak ada pesan yang tertunda.
-      if (choice.message) publishers.inboundApp(app, choice.message);
-      log.info({ from: msg.from, app, forwarded: !!choice.message }, 'Routing via pilihan user');
+      // Teruskan SEMUA pesan asli yang tertahan (bisa kosong bila pengguna memanggil /app).
+      for (const held of choice.messages) {
+        forward(app, held, { arm: !choice.noRearm });
+      }
+      log.info(
+        { from: msg.from, app, forwarded: choice.messages.length },
+        'Routing via pilihan user'
+      );
       await sendSystemMessage(
         msg.from,
-        choice.message
+        choice.messages.length
           ? `Baik, Anda terhubung ke ${config.appLabel(app)}.`
           : `Baik, Anda terhubung ke ${config.appLabel(app)}. Silakan kirim pesan Anda.`
       );
+      // Pesan tertahan dari app yang baru dipilih dikirim setelah konfirmasi di atas.
+      if (hold()) hold().onSwitched(msg.from, app);
       return true;
     }
 
-    // Jawaban tidak valid
     choice.invalidCount = (choice.invalidCount || 0) + 1;
 
     if (choice.invalidCount >= config.menuMaxInvalidAttempts) {
@@ -118,8 +229,6 @@ function createRouter({ config, publishers, sessionStore, sendSystemMessage, log
         { from: msg.from, attempts: choice.invalidCount },
         'Menu dibatalkan setelah jawaban tidak valid berulang — pesan diproses sebagai pesan baru'
       );
-      // Tidak mengirim pesan error lagi; biarkan alur normal yang merespons,
-      // supaya user tidak menerima dua pesan berurutan.
       return false;
     }
 
@@ -130,6 +239,8 @@ function createRouter({ config, publishers, sessionStore, sendSystemMessage, log
     );
     return true;
   }
+
+  // ---------- Alur utama ----------
 
   async function handleInbound(rawMsg) {
     const msg = enrich(rawMsg);
@@ -144,13 +255,16 @@ function createRouter({ config, publishers, sessionStore, sendSystemMessage, log
       );
     }
 
-    // Perintah berpindah aplikasi — diperiksa PALING AWAL, sebelum session aktif,
-    // supaya pengguna selalu bisa keluar dari aplikasi yang sedang melayaninya.
+    // Perintah berpindah aplikasi — diperiksa PALING AWAL.
     if (isSwitchCommand(msg.text)) {
       pendingChoices.delete(msg.from);
-      sessionStore.clear(msg.from);
+      clearAwaiting(msg.from);
+      broadcasts.delete(msg.from);
+      // Sesi lama DIPERTAHANKAN selama menu terbuka (menetap): bila pengguna
+      // meninggalkan menu, ia tetap di app sebelumnya. Memilih = aktivitas.
+      sessionStore.touch(msg.from);
 
-      const pilihan = appsTampil(config.apps);
+      const pilihan = routable();
       if (pilihan.length === 0) {
         await sendSystemMessage(msg.from, 'Belum ada aplikasi yang bisa dipilih.');
         return;
@@ -163,17 +277,31 @@ function createRouter({ config, publishers, sessionStore, sendSystemMessage, log
         return;
       }
 
-      // Pesan berikutnya dari pengguna dianggap sebagai jawaban pilihan.
-      // `message` diisi null: tidak ada pesan asli yang perlu diteruskan,
-      // karena pengguna memang sengaja meminta menu.
       pendingChoices.set(msg.from, {
         apps: pilihan,
-        message: null,
+        messages: [],
         expiresAt: Date.now() + config.menuTtlMinutes * 60 * 1000,
-        invalidCount: 0
+        invalidCount: 0,
+        noRearm: false
       });
       log.info({ from: msg.from }, 'Pengguna meminta pindah aplikasi');
       await sendSystemMessage(msg.from, menuText(pilihan, 'Mau pakai aplikasi yang mana?'));
+      return;
+    }
+
+    // Pola klaim (mis. kode registrasi superApp TE-123456): pesan ini PASTI untuk
+    // app tertentu, apa pun sesi aktifnya. Diperiksa sebelum menu/sesi supaya
+    // pengguna yang baru mendaftar langsung masuk tanpa memilih.
+    const claimedApp = config.matchRoutePattern(msg.text);
+    if (claimedApp && routable().includes(claimedApp)) {
+      pendingChoices.delete(msg.from);
+      clearAwaiting(msg.from);
+      broadcasts.delete(msg.from);
+      const before = sessionStore.getActiveApp(msg.from);
+      sessionStore.setActiveApp(msg.from, claimedApp);
+      forward(claimedApp, msg);
+      log.info({ from: msg.from, app: claimedApp, before }, 'Routing via pola klaim');
+      if (hold() && before !== claimedApp) hold().onSwitched(msg.from, claimedApp);
       return;
     }
 
@@ -182,29 +310,44 @@ function createRouter({ config, publishers, sessionStore, sendSystemMessage, log
     if (choice) {
       const handled = await handlePendingChoice(msg, choice);
       if (handled) return;
-      // menu batal/kedaluwarsa -> lanjut ke alur normal di bawah
     }
 
-    // Session aktif masih valid?
-    const active = sessionStore.getActiveApp(msg.from);
+    // Jawaban "1"/"2" atas pemberitahuan pesan tertunda dari app lain?
+    if (hold() && hold().handleNoticeReply(msg.from, msg.text)) return;
+
+    // Sesi aktif (menetap). Sesi ke app yang sudah tidak bisa dituju (mis. `api`
+    // yang disembunyikan, atau app yang dihapus dari REGISTERED_APPS) dibuang.
+    let active = sessionStore.getActiveApp(msg.from);
+    if (active && !routable().includes(active)) {
+      log.warn({ from: msg.from, app: active }, 'Sesi menunjuk app yang tidak bisa dituju — dibuang');
+      sessionStore.clear(msg.from);
+      active = null;
+    }
     if (active) {
-      publishers.inboundApp(active, msg);
+      sessionStore.touch(msg.from); // pesan pengguna ke app aktif = aktivitas
+      forward(active, msg);
       log.debug({ from: msg.from, app: active }, 'Routing via session aktif');
       return;
     }
 
-    // Tidak ada session -> query semua app terdaftar
+    // Tidak ada sesi -> tanya semua app yang bisa dituju
+    const targets = routable();
+    if (targets.length === 0) {
+      log.error({ from: msg.from }, 'Tidak ada app yang bisa dituju — cek REGISTERED_APPS/MENU_HIDDEN_APPS');
+      return;
+    }
+
     const requestId = crypto.randomUUID();
     const entry = {
       phone: msg.from,
       message: msg,
       yes: [],
+      queried: new Set(targets),
       answered: new Set(),
       timer: null
     };
     pendingQueries.set(requestId, entry);
-    for (const app of config.apps) {
-      // app butuh phone_number di sini — inilah yang dicocokkan ke database user-nya
+    for (const app of targets) {
       publishers.routeQuery(app, {
         from: msg.from,
         phone_number: msg.phone_number,
@@ -212,17 +355,17 @@ function createRouter({ config, publishers, sessionStore, sendSystemMessage, log
       });
     }
     entry.timer = setTimeout(() => resolveQuery(requestId), config.routeQueryTimeoutMs);
-    log.debug({ from: msg.from, requestId }, 'Routing query dikirim ke semua app');
+    log.debug({ from: msg.from, requestId, targets }, 'Routing query dikirim');
   }
 
   function handleRouteReply(app, payload) {
     if (!payload || !payload.request_id) return;
     const entry = pendingQueries.get(payload.request_id);
-    if (!entry || entry.answered.has(app)) return;
+    // Hanya hitung jawaban dari app yang memang ditanya.
+    if (!entry || !entry.queried.has(app) || entry.answered.has(app)) return;
     entry.answered.add(app);
     if (payload.is_user === true) entry.yes.push(app);
-    // semua app sudah menjawab? tidak perlu tunggu timeout penuh
-    if (entry.answered.size >= config.apps.length) {
+    if (entry.answered.size >= entry.queried.size) {
       clearTimeout(entry.timer);
       resolveQuery(payload.request_id);
     }
@@ -233,37 +376,43 @@ function createRouter({ config, publishers, sessionStore, sendSystemMessage, log
     if (!entry) return;
     pendingQueries.delete(requestId);
 
+    // Tepat 1 app mengenali -> routing langsung.
     if (entry.yes.length === 1) {
       const app = entry.yes[0];
       sessionStore.setActiveApp(entry.phone, app);
-      publishers.inboundApp(app, entry.message);
+      forward(app, entry.message);
       log.info({ from: entry.phone, app }, 'Routing via auto-detect (1 app mengenali)');
       return;
     }
 
-    // 0 app atau >1 app mengenali -> perlu pilihan
-    const appsForMenu = appsTampil(entry.yes.length > 1 ? entry.yes : config.apps);
+    // Tidak ada yang mengenali -> nomor baru: teruskan ke SEMUA app (bisa jadi pendaftaran).
+    if (entry.yes.length === 0) {
+      const targets = routable();
+      broadcasts.set(entry.phone, { until: Date.now() + broadcastClaimMs, claimed: null });
+      for (const app of targets) forward(app, entry.message, { arm: false });
+      armReply(entry.phone, entry.message);
+      log.info(
+        { from: entry.phone, targets },
+        'Nomor belum dikenali app mana pun — diteruskan ke semua app'
+      );
+      return;
+    }
 
-    // Menu berisi satu pilihan tidak masuk akal bagi pengguna: tidak ada yang
-    // perlu dipilih. Langsung teruskan saja. Ini juga membuat sistem tahan
-    // ketika route check gagal karena jaringan — pesan tetap sampai ke aplikasi,
-    // dan aplikasi itu sendiri yang memutuskan cara menanggapi nomor tak dikenal.
+    // >1 app mengenali -> menu pilihan, hanya berisi app yang menjawab ya.
+    const appsForMenu = appsTampil(entry.yes);
     if (appsForMenu.length === 1) {
       const app = appsForMenu[0];
       sessionStore.setActiveApp(entry.phone, app);
-      publishers.inboundApp(app, entry.message);
-      log.info(
-        { from: entry.phone, app, yesCount: entry.yes.length },
-        'Hanya satu aplikasi terdaftar — diteruskan tanpa menu'
-      );
+      forward(app, entry.message);
       return;
     }
 
     pendingChoices.set(entry.phone, {
       apps: appsForMenu,
-      message: entry.message,
+      messages: [entry.message],
       expiresAt: Date.now() + config.menuTtlMinutes * 60 * 1000,
-      invalidCount: 0
+      invalidCount: 0,
+      noRearm: false
     });
     log.info(
       { from: entry.phone, candidates: appsForMenu, yesCount: entry.yes.length },
@@ -272,7 +421,7 @@ function createRouter({ config, publishers, sessionStore, sendSystemMessage, log
     await sendSystemMessage(entry.phone, menuText(appsForMenu));
   }
 
-  return { handleInbound, handleRouteReply };
+  return { handleInbound, handleRouteReply, noteAppResponded, claimBroadcast, recentlyForwarded };
 }
 
 module.exports = { createRouter };
