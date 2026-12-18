@@ -27,6 +27,10 @@ function migrate(db) {
   // Des 2026 — dukungan media (foto & dokumen)
   addColumn('message_log', 'media_type', 'TEXT');
   addColumn('held_messages', 'media_json', 'TEXT');
+  // Des 2026 — pelacakan kegagalan: klien wa-api pengirim (client_id) dan
+  // pesan error singkat (mis. dari Baileys saat send_error). Nol/NULL = tidak diketahui.
+  addColumn('message_log', 'client_id', 'TEXT');
+  addColumn('message_log', 'error', 'TEXT');
 }
 
 function getDb() {

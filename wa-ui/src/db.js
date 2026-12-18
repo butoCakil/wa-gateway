@@ -66,17 +66,79 @@ const stats = () => ({
   totalOut: (one("SELECT COUNT(*) c FROM message_log WHERE direction='outbound'") || {}).c || 0
 });
 
-const messages = (limit = 100, filter = 'all') => {
-  let where = '';
-  if (filter === 'in') where = "WHERE direction='inbound'";
-  else if (filter === 'out') where = "WHERE direction='outbound'";
-  else if (filter === 'fail') where = "WHERE status LIKE 'failed:%'";
+/**
+ * Kolom client_id/error ditambahkan gateway lewat migrasi (Des 2026). Panel
+ * membuka database read-only dan bisa berjalan sebelum gateway di-restart,
+ * jadi keberadaan kolom dicek dulu; selama belum ada, nilainya NULL.
+ */
+let knownCols = [];
+function hasCol(name) {
+  if (!knownCols.includes(name)) {
+    try {
+      knownCols = db.prepare('PRAGMA table_info(message_log)').all().map((c) => c.name);
+    } catch { knownCols = []; }
+  }
+  return knownCols.includes(name);
+}
+
+// Nama / nomor asli untuk sebuah tujuan, dicocokkan lewat LID atau nomor telepon.
+const MATCH_IDENTITY = `(im.lid = m.phone_number OR im.real_phone =
+  CASE WHEN instr(m.phone_number,'@') > 0 THEN substr(m.phone_number,1,instr(m.phone_number,'@')-1) ELSE m.phone_number END)`;
+
+/** Pesan terbaru. opts: { filter: all|in|out|fail, client, q } */
+const messages = (limit = 100, opts = {}) => {
+  const o = typeof opts === 'string' ? { filter: opts } : opts;
+  const where = [];
+  const params = [];
+  if (o.filter === 'in') where.push("m.direction='inbound'");
+  else if (o.filter === 'out') where.push("m.direction='outbound'");
+  else if (o.filter === 'fail') where.push("m.status LIKE 'failed:%'");
+  if (o.client && hasCol('client_id')) { where.push('m.client_id = ?'); params.push(o.client); }
+  if (o.q) {
+    where.push(`(m.phone_number LIKE ? OR EXISTS (SELECT 1 FROM identity_map im WHERE ${MATCH_IDENTITY}
+      AND (im.push_name LIKE ? OR im.real_phone LIKE ?)))`);
+    const like = `%${String(o.q).replace(/[%_]/g, '')}%`;
+    params.push(like, like, like);
+  }
+  const clientCol = hasCol('client_id') ? 'm.client_id' : 'NULL';
+  const errorCol = hasCol('error') ? 'm.error' : 'NULL';
   return q(
-    `SELECT id, direction, phone_number, app_name, status, created_at
-     FROM message_log ${where} ORDER BY id DESC LIMIT ?`,
-    [limit]
+    `SELECT m.id, m.direction, m.phone_number, m.app_name, m.status, m.created_at,
+            ${clientCol} AS client_id, ${errorCol} AS error,
+            (SELECT im.push_name FROM identity_map im WHERE ${MATCH_IDENTITY} ORDER BY im.last_seen_at DESC LIMIT 1) AS push_name,
+            (SELECT im.real_phone FROM identity_map im WHERE ${MATCH_IDENTITY} ORDER BY im.last_seen_at DESC LIMIT 1) AS real_phone
+     FROM message_log m ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
+     ORDER BY m.id DESC LIMIT ?`,
+    [...params, limit]
   );
 };
+
+/** Daftar klien wa-api yang pernah tercatat, untuk filter. */
+const clientIds = () =>
+  hasCol('client_id')
+    ? q("SELECT DISTINCT client_id c FROM message_log WHERE client_id IS NOT NULL ORDER BY c").map((r) => r.c)
+    : [];
+
+/**
+ * Kegagalan 7 hari dikelompokkan per penyebab, tujuan, dan klien — untuk
+ * melacak sistem mana yang terus mengirim ke tujuan bermasalah.
+ */
+const failuresByTarget = () =>
+  q(`SELECT m.status, m.phone_number, ${hasCol('client_id') ? 'm.client_id' : 'NULL'} AS client_id,
+            COUNT(*) c, MIN(m.created_at) first_at, MAX(m.created_at) last_at,
+            (SELECT im.push_name FROM identity_map im WHERE ${MATCH_IDENTITY} ORDER BY im.last_seen_at DESC LIMIT 1) AS push_name
+     FROM message_log m
+     WHERE m.status LIKE 'failed:%' AND m.created_at >= datetime('now','-7 days')
+     GROUP BY m.status, m.phone_number, client_id
+     ORDER BY c DESC, last_at DESC LIMIT 30`);
+
+/** Tujuan yang gagal berulang (>= minCount) dalam jendela jam terakhir — untuk peringatan di Ringkasan. */
+const repeatedFailures = (hours = 24, minCount = 3) =>
+  q(`SELECT status, phone_number, ${hasCol('client_id') ? 'client_id' : 'NULL'} AS client_id, COUNT(*) c, MAX(created_at) last_at
+     FROM message_log
+     WHERE status LIKE 'failed:%' AND created_at >= datetime('now', ?)
+     GROUP BY status, phone_number, client_id HAVING c >= ?
+     ORDER BY c DESC`, [`-${parseInt(hours, 10)} hours`, minCount]);
 
 const contacts = (limit = 100) =>
   q(`SELECT im.lid, im.real_phone, im.push_name, im.last_seen_at,
@@ -102,4 +164,4 @@ const dailyOut = () =>
      WHERE direction='outbound' AND status='sent' AND created_at >= datetime('now','-14 days')
      GROUP BY d ORDER BY d`);
 
-module.exports = { open, stats, messages, contacts, failureBreakdown, perApp, dailyOut };
+module.exports = { open, stats, messages, clientIds, failuresByTarget, repeatedFailures, contacts, failureBreakdown, perApp, dailyOut };

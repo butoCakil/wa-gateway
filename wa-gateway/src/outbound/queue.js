@@ -52,7 +52,7 @@ function createOutboundQueue({ config, publishers, limiter, log, mediaStore }) {
   }
 
   function enqueue(item) {
-    // item: { app?, to, text, media?, request_id?, system?, onDone?(status) }
+    // item: { app?, clientId?, to, text, media?, request_id?, system?, onDone?(status) }
     queue.push({ ...item, attempts: item.attempts || 0 });
     kick();
   }
@@ -127,7 +127,8 @@ function createOutboundQueue({ config, publishers, limiter, log, mediaStore }) {
             phone: jid,
             app: item.app || 'gateway',
             status: 'failed:media_missing',
-            mediaType: item.media.type
+            mediaType: item.media.type,
+            clientId: item.clientId
           });
           ack(item, 'failed', 'media_missing');
           done(item, 'failed:media_missing');
@@ -156,7 +157,8 @@ function createOutboundQueue({ config, publishers, limiter, log, mediaStore }) {
           phone: jid,
           app: item.app || 'gateway',
           status: `failed:${check.reason}`,
-          mediaType
+          mediaType,
+          clientId: item.clientId
         });
         ack(item, 'failed', check.reason);
         done(item, `failed:${check.reason}`);
@@ -188,7 +190,8 @@ function createOutboundQueue({ config, publishers, limiter, log, mediaStore }) {
           phone: jid,
           app: item.app || 'gateway',
           status: 'sent',
-          mediaType
+          mediaType,
+          clientId: item.clientId
         });
         ack(item, 'sent');
         log.info({ to: jid, app: item.app || 'gateway', mediaType }, 'Pesan terkirim');
@@ -203,7 +206,9 @@ function createOutboundQueue({ config, publishers, limiter, log, mediaStore }) {
           phone: jid,
           app: item.app || 'gateway',
           status: 'failed:send_error',
-          mediaType
+          mediaType,
+          clientId: item.clientId,
+          error: err && err.message
         });
         ack(item, 'failed', 'send_error');
         log.error({ to: jid, err: err.message }, 'Gagal kirim pesan');

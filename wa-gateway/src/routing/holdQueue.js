@@ -81,6 +81,9 @@ function createHoldQueue({ config, sessionStore, outbound, publishers, isRecentl
       if (labelled) text = row.text ? `[${label(row.session_app)}]\n${row.text}` : `[${label(row.session_app)}]`;
       outbound.enqueue({
         app: row.from_app || undefined,
+        // klien wa-api pengirim = bagian setelah 'api/' pada session_app
+        clientId: row.from_app && String(row.session_app).startsWith(`${row.from_app}/`)
+          ? String(row.session_app).slice(row.from_app.length + 1) : undefined,
         to: lid,
         text,
         media,
@@ -123,7 +126,7 @@ function createHoldQueue({ config, sessionStore, outbound, publishers, isRecentl
 
   /**
    * Keputusan untuk pesan keluar dari sebuah app (bukan pesan sistem gateway).
-   * @param {{app:string, sessionApp:string|null, to:string, text:string, media?:object, request_id?:string, urgent?:boolean}} item
+   * @param {{app:string, sessionApp:string|null, clientId?:string, to:string, text:string, media?:object, request_id?:string, urgent?:boolean}} item
    * @returns {'direct'|'held'}
    */
   function handlePush(item) {
@@ -132,6 +135,7 @@ function createHoldQueue({ config, sessionStore, outbound, publishers, isRecentl
     const direct = () =>
       outbound.enqueue({
         app: item.app,
+        clientId: item.clientId,
         to: item.to,
         text: item.text,
         media: item.media,
