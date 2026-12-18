@@ -77,8 +77,108 @@ function healthCards(sys) {
   return `<h2>Kesehatan sistem</h2><div class="grid">${cards.join('')}</div>`;
 }
 
+
+/* ---------- Grafik lalu lintas (Ringkasan) ---------- */
+const nf = (n) => Number(n).toLocaleString('id-ID', { maximumFractionDigits: 1 });
+
+function trafficChart(ser) {
+  const W = 720, H = 230, L = 38, R = 14, T = 14, B = 26;
+  const pts = ser.points, n = pts.length;
+  const peak = Math.max(1, ...pts.map((x) => Math.max(x.masuk, x.keluar)), ser.avg.masuk, ser.avg.keluar);
+  const step = Math.pow(10, Math.floor(Math.log10(peak)));
+  const top = Math.ceil(peak / step) * step >= peak * 1.15 ? Math.ceil(peak / step) * step : Math.ceil((peak * 1.15) / step) * step;
+  const x = (i) => L + (n === 1 ? 0 : (i * (W - L - R)) / (n - 1));
+  const y = (v) => T + (H - T - B) * (1 - v / top);
+  const line = (k) => pts.map((d, i) => `${x(i).toFixed(1)},${y(d[k]).toFixed(1)}`).join(' ');
+
+  const grid = [0, 0.25, 0.5, 0.75, 1].map((f) => {
+    const v = top * f;
+    return `<line x1="${L}" x2="${W - R}" y1="${y(v).toFixed(1)}" y2="${y(v).toFixed(1)}" stroke="var(--line)" stroke-width="1"/>
+      <text x="${L - 6}" y="${(y(v) + 3).toFixed(1)}" text-anchor="end" fill="var(--ink-faint)" font-size="10" font-family="var(--mono)">${nf(v)}</text>`;
+  }).join('');
+  const every = n > 14 ? 3 : 1;
+  const xl = pts.map((d, i) => (i % every === 0 || i === n - 1)
+    ? `<text x="${x(i).toFixed(1)}" y="${H - 8}" text-anchor="middle" fill="var(--ink-faint)" font-size="10" font-family="var(--mono)">${esc(d.label)}</text>` : '').join('');
+  const dots = (k, c) => pts.map((d, i) => `<circle cx="${x(i).toFixed(1)}" cy="${y(d[k]).toFixed(1)}" r="3" fill="${c}">
+      <title>${esc(d.full)} — masuk ${d.masuk}, keluar ${d.keluar}, gagal ${d.gagal}</title></circle>`).join('');
+  const avgLine = (k, c) => `<line x1="${L}" x2="${W - R}" y1="${y(ser.avg[k]).toFixed(1)}" y2="${y(ser.avg[k]).toFixed(1)}"
+      stroke="${c}" stroke-width="1.4" stroke-dasharray="6 5" opacity=".85"><title>Rata-rata ${k}: ${nf(ser.avg[k])} per ${ser.unit}</title></line>`;
+
+  return `<svg viewBox="0 0 ${W} ${H}" style="width:100%;height:auto;display:block" role="img"
+      aria-label="Grafik pesan masuk dan keluar">
+    ${grid}${xl}
+    ${avgLine('masuk', 'var(--accent)')}${avgLine('keluar', 'var(--ok)')}
+    <polyline points="${line('masuk')}" fill="none" stroke="var(--accent)" stroke-width="2" stroke-linejoin="round"/>
+    <polyline points="${line('keluar')}" fill="none" stroke="var(--ok)" stroke-width="2" stroke-linejoin="round"/>
+    ${dots('masuk', 'var(--accent)')}${dots('keluar', 'var(--ok)')}
+  </svg>`;
+}
+
+function trafficSection({ ser, usage, apps, sel }) {
+  const href = (o) => {
+    const p = new URLSearchParams();
+    const v = { r: ser.range, app: sel, ...o };
+    if (v.r && v.r !== '24j') p.set('r', v.r);
+    if (v.app) p.set('app', v.app);
+    const t = p.toString();
+    return '/' + (t ? '?' + t : '');
+  };
+  const tabs = [['24j', '24 jam'], ['14h', '14 hari']].map(([k, l]) =>
+    `<a href="${esc(href({ r: k }))}" class="${ser.range === k ? 'on' : ''}">${l}</a>`).join('');
+  const selLabel = !sel ? 'Semua aplikasi' : ((apps || []).find((a) => a.key === sel) || { label: sel }).label;
+  const opts = [`<option value="">Semua aplikasi</option>`].concat((apps || []).map((a) =>
+    `<option value="${esc(a.key)}"${a.key === sel ? ' selected' : ''}>${esc(a.label)}</option>`)).join('');
+
+  const totalAll = usage.reduce((a, u) => ({ masuk: a.masuk + u.masuk, keluar: a.keluar + u.keluar, gagal: a.gagal + u.gagal }),
+    { masuk: 0, keluar: 0, gagal: 0 });
+  const grand = Math.max(1, totalAll.masuk + totalAll.keluar);
+  const rows = usage.map((u) => {
+    const t = u.masuk + u.keluar;
+    return `<tr><td><a href="${esc(href({ app: u.key }))}">${esc(u.app)}</a></td>
+      <td data-l="Masuk">${u.masuk}</td><td data-l="Keluar">${u.keluar}</td>
+      <td data-l="Gagal">${u.gagal ? `<span class="tag bad">${u.gagal}</span>` : 0}</td>
+      <td data-l="Porsi">${Math.round((t / grand) * 100)}%</td></tr>`;
+  }).join('');
+  const peak = ser.points.reduce((m, d) => (d.masuk + d.keluar > m.masuk + m.keluar ? d : m), ser.points[0] || { masuk: 0, keluar: 0, full: '-' });
+  const per = ser.range === '24j' ? '24 jam terakhir' : '14 hari terakhir';
+
+  return `<h2>Lalu lintas pesan, ${per}</h2>
+    <div class="filters" style="align-items:center;flex-wrap:wrap">${tabs}
+      <form method="get" action="/" style="margin-left:auto;display:flex;gap:6px">
+        ${ser.range !== '24j' ? `<input type="hidden" name="r" value="${esc(ser.range)}">` : ''}
+        <select name="app" onchange="this.form.submit()" style="width:210px">${opts}</select>
+        <noscript><button class="btn">Terapkan</button></noscript>
+      </form></div>
+    <div class="grid">
+      <div class="card"><div class="k">Masuk</div><div class="v">${ser.total.masuk}</div>
+        <div class="n">rata-rata ${nf(ser.avg.masuk)} per ${ser.unit}</div></div>
+      <div class="card"><div class="k">Keluar</div><div class="v ok">${ser.total.keluar}</div>
+        <div class="n">rata-rata ${nf(ser.avg.keluar)} per ${ser.unit}</div></div>
+      <div class="card"><div class="k">Gagal</div><div class="v ${ser.total.gagal ? 'crit' : ''}">${ser.total.gagal}</div>
+        <div class="n">rata-rata ${nf(ser.avg.gagal)} per ${ser.unit}</div></div>
+      <div class="card"><div class="k">Puncak</div><div class="v">${peak.masuk + peak.keluar}</div>
+        <div class="n">${esc(peak.full)}</div></div>
+    </div>
+    <div class="card" style="margin-top:12px">
+      <div class="faint" style="font-size:12px;margin-bottom:6px">${esc(selLabel)} · jam/hari mengikuti waktu setempat
+        · sumbu bawah: ${ser.unit === 'jam' ? 'jam' : 'tanggal'}</div>
+      ${trafficChart(ser)}
+      <div style="display:flex;gap:16px;flex-wrap:wrap;font-size:12px;margin-top:6px;color:var(--ink-dim)">
+        <span><b style="color:var(--accent)">━</b> masuk</span>
+        <span><b style="color:var(--ok)">━</b> keluar (terkirim)</span>
+        <span>╌╌ garis putus-putus: rata-rata per ${ser.unit}</span>
+      </div>
+    </div>
+    <h3 style="margin:16px 0 6px;font-size:14px">Pemakaian per aplikasi/layanan, ${per}</h3>
+    <div class="wrapper">${rows
+      ? `<table class="cfg"><thead><tr><th>Aplikasi</th><th>Masuk</th><th>Keluar</th><th>Gagal</th><th>Porsi</th></tr></thead>
+         <tbody>${rows}<tr><td><b>Semua aplikasi</b></td><td data-l="Masuk"><b>${totalAll.masuk}</b></td>
+         <td data-l="Keluar"><b>${totalAll.keluar}</b></td><td data-l="Gagal"><b>${totalAll.gagal}</b></td><td data-l="Porsi">100%</td></tr></tbody></table>`
+      : '<div class="empty">Belum ada lalu lintas pada periode ini.</div>'}</div>`;
+}
+
 /* ---------- Ringkasan ---------- */
-function overview({ current, pulse, stats, procs, dailyLimit, perApp, daily, repeated, sys, gatewayLabel }) {
+function overview({ current, pulse, stats, procs, dailyLimit, ser, usage, apps, sel, repeated, sys, gatewayLabel }) {
   const limit = dailyLimit === null ? null : parseInt(dailyLimit, 10);
   const unlimited = limit === 0 || limit === null;
   const pct = unlimited ? 0 : Math.min(100, Math.round((stats.sentToday / limit) * 100));
@@ -89,18 +189,7 @@ function overview({ current, pulse, stats, procs, dailyLimit, perApp, daily, rep
       <td><span class="tag ${p.status === 'online' ? 'out' : 'bad'}">${esc(p.status)}</span></td>
       <td>${fmtDur(p.uptimeMs)}</td><td>${p.memMb} MB</td><td>${p.restarts}</td></tr>`).join('');
 
-  const max = Math.max(1, ...daily.map((d) => d.c));
-  const bars = daily.map((d) => {
-    const h = Math.max(3, Math.round((d.c / max) * 46));
-    return `<div style="flex:1;display:flex;flex-direction:column;justify-content:flex-end;align-items:center;gap:5px">
-      <div style="width:100%;max-width:26px;height:${h}px;background:var(--ok);opacity:.75;border-radius:2px"
-           title="${esc(d.d)}: ${d.c} pesan"></div>
-      <span style="font-family:var(--mono);font-size:9px;color:var(--ink-faint)">${esc(d.d.slice(8))}</span>
-    </div>`;
-  }).join('');
-
-  const appRows = (perApp || []).map((a) => `<tr><td>${esc(a.app)}</td>
-      <td>${a.masuk || 0}</td><td>${a.keluar || 0}</td></tr>`).join('');
+  const usageSection = trafficSection({ ser, usage, apps, sel });
 
   const needQr = current.status === 'qr-needed' ||
     (current.status === 'offline' && current.reason === 'logged-out');
@@ -135,19 +224,13 @@ function overview({ current, pulse, stats, procs, dailyLimit, perApp, daily, rep
 
     ${sys ? healthCards(sys) : ''}
 
-    <h2>Pesan terkirim, 14 hari</h2>
-    <div class="card"><div style="display:flex;gap:4px;align-items:flex-end;height:70px">${bars || '<span class="faint">Belum ada data</span>'}</div></div>
+    ${usageSection}
 
     <h2>Proses</h2>
     <div class="wrapper">${procs
       ? `<table><thead><tr><th>Proses</th><th>Status</th><th>Aktif</th><th>Memori</th><th>Restart</th></tr></thead>
          <tbody>${procRows}</tbody></table>`
-      : '<div class="empty">Daftar proses tidak terbaca. Panel perlu akses perintah <code>pm2</code>.</div>'}</div>
-
-    <h2>Per aplikasi, 7 hari</h2>
-    <div class="wrapper">${appRows
-      ? `<table><thead><tr><th>Aplikasi</th><th>Masuk</th><th>Keluar</th></tr></thead><tbody>${appRows}</tbody></table>`
-      : '<div class="empty">Belum ada lalu lintas.</div>'}</div>`
+      : '<div class="empty">Daftar proses tidak terbaca. Panel perlu akses perintah <code>pm2</code>.</div>'}</div>`
   });
 }
 

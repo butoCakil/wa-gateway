@@ -28,6 +28,7 @@ function startBaileys({ config, log, onStatus, onSocketReady, onSocketDown, onMe
 
     const sock = makeWASocket({
       version,
+      keepAliveIntervalMs: Number(process.env.WA_KEEPALIVE_MS) || 30_000,
       auth: state,
       logger: pino({ level: 'warn' }), // logger internal Baileys — jangan terlalu berisik
       markOnlineOnConnect: false,      // jangan tampil "online" terus-menerus
