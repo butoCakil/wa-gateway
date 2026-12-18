@@ -13,6 +13,8 @@
 // Tanpa ini, nilai basi di environment PM2 diam-diam mengalahkan .env (insiden 12 Agu 2026).
 require('dotenv').config({ override: true });
 const http = require('http');
+const fs = require('fs');
+const path = require('path');
 const crypto = require('crypto');
 const { URL } = require('url');
 const mqtt = require('mqtt');
@@ -25,7 +27,8 @@ const ops = require('./ops');
 const pages = require('./pages');
 const registry = require('./registry');
 const confmodel = require('./confmodel');
-const { loginPage } = require('./view');
+const { createNotes } = require('./notes');
+const { loginPage, esc } = require('./view');
 
 const log = pino({
   level: process.env.LOG_LEVEL || 'info',
@@ -60,7 +63,8 @@ const CFG = {
   botNumber: (process.env.BOT_NUMBER || '-').trim(),
   // Berkas .env proses lain (opsional) untuk halaman Konfigurasi
   waApiEnv: (process.env.WA_API_ENV || '').trim(),
-  watchdogEnv: (process.env.WATCHDOG_ENV || '').trim()
+  watchdogEnv: (process.env.WATCHDOG_ENV || '').trim(),
+  contactNotesFile: (process.env.CONTACT_NOTES_FILE || path.join(__dirname, '..', 'contact-notes.json')).trim()
 };
 
 // Zona waktu "hari ini": satu sumber kebenaran = .env gateway (kecuali ditimpa di .env panel).
@@ -156,6 +160,61 @@ function readBody(req, limit = 16 * 1024) {
 const parseForm = (s) => Object.fromEntries(new URLSearchParams(s));
 
 const arr = (x) => (Array.isArray(x) ? x : []);
+const notes = createNotes(CFG.contactNotesFile);
+
+const envPathOf = { gateway: CFG.gatewayEnv, api: CFG.waApiEnv, watchdog: CFG.watchdogEnv };
+
+/**
+ * Proses yang .env-nya diubah SETELAH proses itu mulai (nilai baru belum berlaku).
+ * Dibandingkan: waktu ubah berkas .env vs waktu mulai proses menurut PM2.
+ */
+async function pendingRestarts() {
+  const procs = await ops.pm2ListCached();
+  if (!procs) return [];
+  const out = [];
+  for (const svc of registry.SERVICES) {
+    const envPath = envPathOf[svc.id];
+    if (!envPath) continue;
+    let mtime;
+    try { mtime = fs.statSync(envPath).mtimeMs; } catch { continue; }
+    const proc = procs.find((x) => x.name === svc.proc);
+    if (!proc || proc.status !== 'online' || !proc.uptimeMs) continue;
+    const startedAt = Date.now() - proc.uptimeMs;
+    if (mtime > startedAt + 2000) {
+      out.push({ proc: svc.proc, envAt: mtime, startedAt, canRestart: CFG.pm2Apps.includes(svc.proc) });
+    }
+  }
+  return out;
+}
+
+function pendingBanner(list) {
+  if (!list.length) return '';
+  const t = (ms) => new Date(ms).toLocaleString('id-ID');
+  const items = list.map((x) => `<b>${esc(x.proc)}</b> (.env diubah ${esc(t(x.envAt))}, proses mulai ${esc(t(x.startedAt))}) ` +
+    (x.canRestart ? '— <a href="/control">jalankan ulang di Kontrol</a>'
+      : `— jalankan ulang lewat SSH: <code>pm2 restart ${esc(x.proc)}</code>`)).join('<br>');
+  return `<div class="note" style="border-left-color:var(--warn)"><b>Perubahan belum berlaku.</b>
+    Berkas .env diubah setelah proses berikut dijalankan, jadi proses masih memakai nilai lama:<br>${items}</div>`;
+}
+
+/** Kesehatan sistem untuk Ringkasan: MQTT panel, wa-api, database, disk, pesan tertahan. */
+async function sysStatus() {
+  const out = { mqtt: client.connected, api: null, dbSize: null, disk: null, held: db.heldStats() };
+  try { out.dbSize = fs.statSync(CFG.gatewayDb).size; } catch { /* abaikan */ }
+  try {
+    const s = fs.statfsSync(path.dirname(CFG.gatewayDb));
+    out.disk = { freeGb: (s.bavail * s.bsize) / 1e9, totalGb: (s.blocks * s.bsize) / 1e9 };
+  } catch { /* statfs tidak tersedia */ }
+  if (CFG.apiBase) {
+    try {
+      const r = await fetch(`${CFG.apiBase}/health`, { signal: AbortSignal.timeout(1500) });
+      out.api = await r.json();
+    } catch (err) {
+      out.api = { error: err.message };
+    }
+  }
+  return out;
+}
 
 // ---------- Server ----------
 const gatewayLabel = (process.env.GATEWAY_LABEL || 'X200MA').trim();
@@ -167,7 +226,9 @@ const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, `http://${req.headers.host || 'x'}`);
   const p = url.pathname;
 
+  let pendingHtml = ''; // banner "perubahan belum berlaku", diisi setelah login
   const html = (body, code = 200) => {
+    body = String(body).replace('<!--PENDING-->', pendingHtml);
     res.writeHead(code, {
       'Content-Type': 'text/html; charset=utf-8',
       'Cache-Control': 'no-store',
@@ -209,13 +270,17 @@ const server = http.createServer(async (req, res) => {
 
     const current = state.getCurrent();
     const pulse = state.getPulse();
+    if (req.method === 'GET') {
+      try { pendingHtml = pendingBanner(await pendingRestarts()); } catch { pendingHtml = ''; }
+    }
 
     if (p === '/' ) {
-      const procs = await ops.pm2List();
+      const procs = await ops.pm2ListCached();
       return html(pages.overview({
         current, pulse, stats: db.stats(), procs,
         dailyLimit: ops.readEnvValue(CFG.gatewayEnv, 'WARMUP_DAILY_LIMIT') || registry.editableFor('gateway').WARMUP_DAILY_LIMIT.def,
-        perApp: db.perApp(), daily: db.dailyOut(), repeated: arr(db.repeatedFailures()), gatewayLabel
+        perApp: db.perApp(), daily: db.dailyOut(), repeated: arr(db.repeatedFailures()),
+        sys: await sysStatus(), gatewayLabel
       }));
     }
 
@@ -223,17 +288,39 @@ const server = http.createServer(async (req, res) => {
       const f = ['all', 'in', 'out', 'fail'].includes(url.searchParams.get('f')) ? url.searchParams.get('f') : 'all';
       const client = (url.searchParams.get('client') || '').trim().slice(0, 64);
       const qtext = (url.searchParams.get('q') || '').trim().slice(0, 64);
-      const rows = db.messages(150, { filter: f, client, q: qtext });
+      const PAGE = 100;
+      const page = Math.max(1, Math.min(1000, parseInt(url.searchParams.get('page') || '1', 10) || 1));
+      const fetched = arr(db.messages(PAGE + 1, { filter: f, client, q: qtext, offset: (page - 1) * PAGE }));
       return html(pages.messages({
-        rows: Array.isArray(rows) ? rows : [], filter: f, client, q: qtext,
+        rows: fetched.slice(0, PAGE), hasNext: fetched.length > PAGE, page,
+        filter: f, client, q: qtext,
         clients: arr(db.clientIds()),
         byTarget: arr(db.failuresByTarget()),
         fails: db.failureBreakdown(), gatewayLabel
       }));
     }
 
-    if (p === '/contacts') {
-      return html(pages.contacts({ rows: db.contacts(150) || [], gatewayLabel }));
+    if (p === '/contacts' && req.method === 'GET') {
+      const f = flash; flash = null;
+      const search = (url.searchParams.get('q') || '').trim().slice(0, 64);
+      return html(pages.contacts({ rows: arr(db.contacts(150, search, search
+        ? Object.entries(notes.all()).filter(([, t]) => String(t).toLowerCase().includes(search.toLowerCase())).map(([k]) => k) : [])), search, notes: notes.all(), flash: f, gatewayLabel }));
+    }
+
+    if (p === '/contacts/note' && req.method === 'POST') {
+      const form = parseForm(await readBody(req));
+      const lid = String(form.lid || '').trim();
+      if (!/^[0-9A-Za-z.:_@-]{3,80}$/.test(lid) || !db.contactExists(lid)) {
+        flash = { ok: false, msg: 'Kontak tidak dikenal' };
+      } else {
+        try {
+          notes.set(lid, form.note);
+          flash = { ok: true, msg: 'Catatan disimpan' };
+        } catch (err) {
+          flash = { ok: false, msg: `Catatan gagal disimpan: ${err.message}` };
+        }
+      }
+      return redirect('/contacts');
     }
 
     if (p === '/pairing') {
@@ -246,7 +333,10 @@ const server = http.createServer(async (req, res) => {
           log.error({ err: err.message }, 'Gagal membuat gambar QR');
         }
       }
-      return html(pages.pairing({ current, qrSvg: svg, qrAt, gatewayLabel }));
+      // Perintah hapus sesi mengikuti AUTH_DIR di .env gateway (relatif terhadap folder gateway)
+      const authDir = ops.readEnvValue(CFG.gatewayEnv, 'AUTH_DIR') || registry.SERVICES[0].keys.find((k) => k.key === 'AUTH_DIR').def;
+      const authAbs = path.resolve(path.dirname(CFG.gatewayEnv), authDir);
+      return html(pages.pairing({ current, qrSvg: svg, qrAt, authCmd: `rm -rf ${authAbs}/*`, gatewayLabel }));
     }
 
     if (p === '/apps' && req.method === 'GET') {
@@ -320,7 +410,7 @@ const server = http.createServer(async (req, res) => {
       const f = flash; flash = null;
       const t = lastApiToken; lastApiToken = null; // tampil sekali saja
       return html(pages.integrations({
-        clients: ops.bacaKlien(CFG.clientsFile), flash: f, newToken: t,
+        clients: ops.bacaKlien(CFG.clientsFile), stats: db.clientStats(), flash: f, newToken: t,
         apiBase: CFG.apiBase, botNumber: CFG.botNumber, gatewayLabel
       }));
     }
@@ -405,6 +495,49 @@ const server = http.createServer(async (req, res) => {
       return redirect('/integrations');
     }
 
+    if (p === '/integrations/edit' && req.method === 'POST') {
+      const form = parseForm(await readBody(req));
+      const id = String(form.id || '').trim();
+      const daftar = ops.bacaKlien(CFG.clientsFile);
+      const c = daftar.find((x) => x.id === id);
+      if (!c) { flash = { ok: false, msg: 'Aplikasi tidak ditemukan' }; return redirect('/integrations'); }
+
+      const v = ops.validasiKlien({
+        id, label: form.label, numbers: form.numbers,
+        webhook_url: String(form.webhook_url || '').trim(),
+        route_check_url: String(form.route_check_url || '').trim(),
+        payload_format: form.payload_format
+      });
+      const mediaBase = String(form.media_base_url || '').trim().replace(/\/+$/, '');
+      if (!v.ok) { flash = { ok: false, msg: v.msg }; return redirect('/integrations'); }
+      if (mediaBase && !/^https?:\/\//.test(mediaBase)) {
+        flash = { ok: false, msg: 'Alamat dasar media harus diawali http:// atau https://' };
+        return redirect('/integrations');
+      }
+
+      const hadWebhook = !!c.webhook_url;
+      const oldLabel = c.label;
+      c.label = String(form.label).trim();
+      c.numbers = v.numbers;
+      c.webhook_url = String(form.webhook_url || '').trim() || null;
+      c.route_check_url = String(form.route_check_url || '').trim() || null;
+      c.payload_format = v.payload_format;
+      if (mediaBase) c.media_base_url = mediaBase; else delete c.media_base_url;
+
+      const r = ops.simpanKlien(CFG.clientsFile, daftar);
+      if (r.ok) {
+        const daftarApp = !!c.webhook_url !== hadWebhook || c.label !== oldLabel;
+        if (daftarApp) sinkronGatewayApps();
+        flash = {
+          ok: true,
+          msg: `Aplikasi "${id}" diperbarui; wa-api langsung memakainya.` +
+            (daftarApp ? ' Daftar aplikasi gateway ikut berubah — jalankan ulang wa-gateway agar menu pilihan mengikuti.' : '')
+        };
+      } else flash = { ok: false, msg: r.msg };
+      log.warn({ id, ok: r.ok }, 'Ubah klien API dari panel');
+      return redirect('/integrations');
+    }
+
     if (p === '/integrations/remove' && req.method === 'POST') {
       const form = parseForm(await readBody(req));
       const id = String(form.id || '').trim();
@@ -418,7 +551,7 @@ const server = http.createServer(async (req, res) => {
 
     if (p === '/settings') return redirect('/config'); // halaman lama digantikan Konfigurasi
 
-    const envPaths = { gateway: CFG.gatewayEnv, api: CFG.waApiEnv, watchdog: CFG.watchdogEnv };
+    const envPaths = envPathOf;
 
     if (p === '/config' && req.method === 'GET') {
       const f = flash; flash = null;
@@ -472,11 +605,22 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (p === '/control' && req.method === 'GET') {
-      const procs = await ops.pm2List();
+      const procs = await ops.pm2ListCached(0);
       const f = flash; flash = null;
       return html(pages.control({
         procs, dailyLimit: ops.readEnvValue(CFG.gatewayEnv, 'WARMUP_DAILY_LIMIT') || registry.editableFor('gateway').WARMUP_DAILY_LIMIT.def,
         allowed: CFG.pm2Apps, flash: f, gatewayLabel
+      }));
+    }
+
+    if (p === '/control/logs' && req.method === 'GET') {
+      const name = String(url.searchParams.get('name') || '');
+      const kind = url.searchParams.get('kind') === 'err' ? 'err' : 'out';
+      const procs = (await ops.pm2ListCached()) || [];
+      const proc = procs.find((x) => x.name === name); // hanya proses yang dikenal PM2
+      if (!proc) return html('<p style="font-family:system-ui;padding:40px">Proses tidak dikenal. <a href="/control">Kembali</a>.</p>', 404);
+      return html(pages.logs({
+        name, kind, result: ops.tailLog(kind === 'err' ? proc.errLog : proc.outLog, 100), gatewayLabel
       }));
     }
 

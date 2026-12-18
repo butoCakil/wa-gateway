@@ -28,7 +28,9 @@ function pm2List() {
             restarts: (p.pm2_env && p.pm2_env.restart_time) || 0,
             uptimeMs: p.pm2_env && p.pm2_env.pm_uptime ? Date.now() - p.pm2_env.pm_uptime : 0,
             memMb: p.monit ? Math.round((p.monit.memory || 0) / 1048576) : 0,
-            cpu: p.monit ? p.monit.cpu || 0 : 0
+            cpu: p.monit ? p.monit.cpu || 0 : 0,
+            outLog: (p.pm2_env && p.pm2_env.pm_out_log_path) || null,
+            errLog: (p.pm2_env && p.pm2_env.pm_err_log_path) || null
           }))
         );
       } catch {
@@ -38,9 +40,62 @@ function pm2List() {
   });
 }
 
+// Daftar proses dipakai banyak halaman (banner "perlu restart", Ringkasan, Kontrol);
+// simpan sebentar supaya tidak memanggil `pm2 jlist` tiap permintaan.
+let pm2Cache = { at: 0, value: null };
+async function pm2ListCached(ttlMs = 8000) {
+  if (Date.now() - pm2Cache.at < ttlMs) return pm2Cache.value;
+  const value = await pm2List();
+  pm2Cache = { at: Date.now(), value };
+  return value;
+}
+
+/**
+ * Baca N baris terakhir sebuah berkas log, dirapikan dan DISAMARKAN: token pada
+ * URL/header dan deretan heksadesimal panjang (token, ID) diganti, supaya log
+ * aman ditampilkan/di-screenshot. Baris JSON (pino) diubah menjadi satu baris
+ * "waktu LEVEL pesan {rincian}".
+ */
+const LEVELS = { 10: 'TRACE', 20: 'DEBUG', 30: 'INFO', 40: 'WARN', 50: 'ERROR', 60: 'FATAL' };
+function maskSecrets(text) {
+  return String(text)
+    .replace(/([?&](?:token|key|secret|apikey|api_key|password)=)[^&\s"']+/gi, '$1[disamarkan]')
+    .replace(/(Bearer\s+)[A-Za-z0-9._\-]{8,}/gi, '$1[disamarkan]')
+    .replace(/\b[a-f0-9]{32,}\b(?!\.[a-z0-9])/gi, '[disamarkan]');
+}
+function tailLog(file, maxLines = 100) {
+  if (!file) return { ok: false, msg: 'Lokasi log proses ini tidak diketahui' };
+  try {
+    const st = fs.statSync(file);
+    const size = Math.min(st.size, 128 * 1024);
+    const fd = fs.openSync(file, 'r');
+    const buf = Buffer.alloc(size);
+    fs.readSync(fd, buf, 0, size, st.size - size);
+    fs.closeSync(fd);
+    let lines = buf.toString('utf8').split('\n');
+    if (st.size > size) lines = lines.slice(1); // baris pertama bisa terpotong
+    lines = lines.filter((l) => l.trim()).slice(-maxLines).map((l) => {
+      try {
+        const j = JSON.parse(l);
+        if (j && typeof j === 'object' && j.msg !== undefined) {
+          const { level, time, msg, pid, hostname, ...rest } = j;
+          const t = time ? new Date(time).toLocaleString('id-ID') : '';
+          const extra = Object.keys(rest).length ? ' ' + JSON.stringify(rest) : '';
+          return `${t} ${LEVELS[level] || level} ${msg}${extra}`;
+        }
+      } catch { /* bukan JSON */ }
+      return l;
+    });
+    return { ok: true, lines: lines.map(maskSecrets), file: path.basename(file), size: st.size };
+  } catch (err) {
+    return { ok: false, msg: err.code === 'ENOENT' ? 'Berkas log belum ada' : err.message };
+  }
+}
+
 function pm2Restart(name, allowed) {
   return new Promise((resolve) => {
     if (!allowed.includes(name)) return resolve({ ok: false, msg: `Proses ${name} tidak diizinkan` });
+    pm2Cache = { at: 0, value: null };
     execFile('pm2', ['restart', name, '--update-env'], { timeout: 45000 }, (err, stdout, stderr) => {
       if (err) return resolve({ ok: false, msg: (stderr || err.message).slice(0, 300) });
       resolve({ ok: true, msg: `${name} dijalankan ulang` });
@@ -291,7 +346,7 @@ module.exports = {
   newApiToken: apistore.newToken,
   tokenPrefix: apistore.tokenPrefix,
   normalisasiNomor: apistore.normalisasiNomor,
-  pm2List, pm2Restart,
+  pm2List, pm2ListCached, pm2Restart, tailLog, maskSecrets,
   readEnvValue, readEnvAll,
   EDITABLE, validateDef, validateValue, writeEnvValues,
   readApps, writeApps, APP_NAME_RE, generateToken

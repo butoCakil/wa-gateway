@@ -130,7 +130,8 @@ pre{font-family:var(--mono);font-size:12px;background:var(--bg);border:1px solid
   /* Tabel konfigurasi: tiap baris menjadi satu kartu di layar sempit */
   table.cfg thead{display:none}
   table.cfg tr{display:block;padding:10px 12px;border-bottom:1px solid var(--line)}
-  table.cfg td{display:block;padding:3px 0;border:0;min-width:0!important}
+  table.cfg td{display:block;padding:3px 0;border:0;min-width:0!important;word-break:break-word}
+  table.cfg td[data-l]::before{content:attr(data-l) ': ';color:var(--ink-faint);font-size:11px}
 }
 @media (prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
 `;
@@ -196,8 +197,15 @@ function layout({ title, active, body, gatewayLabel }) {
     <nav>${nav.map(([h, l]) => `<a href="${h}" ${h === active ? 'class="on"' : ''}>${esc(l)}</a>`).join('')}</nav>
     <div class="foot">Panel internal<br>Akses lewat Tailscale<br><a href="/logout">Keluar</a></div>
   </aside>
-  <main>${body}</main>
-</div></body></html>`;
+  <main><!--PENDING-->${body}</main>
+</div>
+<script>
+// Nilai rahasia (mis. token di URL webhook) disamarkan; klik untuk menampilkan/menyembunyikan.
+document.addEventListener('click',function(e){var b=e.target.closest('[data-reveal]');if(!b)return;
+var t=b.parentNode.querySelector('.sec');if(!t)return;var on=t.getAttribute('data-on')==='1';
+t.textContent=on?t.getAttribute('data-mask'):t.getAttribute('data-full');t.setAttribute('data-on',on?'0':'1');
+b.textContent=on?'tampilkan':'sembunyikan';});
+</script></body></html>`;
 }
 
 function loginPage(err) {
@@ -220,4 +228,8 @@ body{display:flex;align-items:center;justify-content:center;min-height:100vh;pad
 </form></body></html>`;
 }
 
-module.exports = { esc, layout, loginPage, pulseStrip, statusClass, statusLabel };
+/** Teks rahasia: tampil disamarkan, tombol "tampilkan" membukanya di browser. */
+const secretSpan = (full, mask) => `<span class="sec mono" data-on="0" data-full="${esc(full)}" data-mask="${esc(mask)}">${esc(mask)}</span>
+<button type="button" class="btn" data-reveal style="padding:1px 7px;font-size:11px;margin-left:6px">tampilkan</button>`;
+
+module.exports = { secretSpan, esc, layout, loginPage, pulseStrip, statusClass, statusLabel };

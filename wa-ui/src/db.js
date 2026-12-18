@@ -108,8 +108,8 @@ const messages = (limit = 100, opts = {}) => {
             (SELECT im.push_name FROM identity_map im WHERE ${MATCH_IDENTITY} ORDER BY im.last_seen_at DESC LIMIT 1) AS push_name,
             (SELECT im.real_phone FROM identity_map im WHERE ${MATCH_IDENTITY} ORDER BY im.last_seen_at DESC LIMIT 1) AS real_phone
      FROM message_log m ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
-     ORDER BY m.id DESC LIMIT ?`,
-    [...params, limit]
+     ORDER BY m.id DESC LIMIT ? OFFSET ?`,
+    [...params, limit, o.offset || 0]
   );
 };
 
@@ -140,12 +140,24 @@ const repeatedFailures = (hours = 24, minCount = 3) =>
      GROUP BY status, phone_number, client_id HAVING c >= ?
      ORDER BY c DESC`, [`-${parseInt(hours, 10)} hours`, minCount]);
 
-const contacts = (limit = 100) =>
-  q(`SELECT im.lid, im.real_phone, im.push_name, im.last_seen_at,
-            s.active_app, s.last_activity_at
+/** extraLids: LID yang juga dianggap cocok (mis. yang catatannya memuat kata pencarian). */
+const contacts = (limit = 100, search = '', extraLids = []) => {
+  const lids = extraLids.slice(0, 200);
+  const where = search
+    ? `WHERE (im.real_phone LIKE ? OR im.push_name LIKE ? OR im.lid LIKE ?${lids.length ? ` OR im.lid IN (${lids.map(() => '?').join(',')})` : ''})`
+    : '';
+  const like = `%${String(search).replace(/[%_]/g, '')}%`;
+  return q(`SELECT im.lid, im.real_phone, im.push_name, im.last_seen_at,
+            s.active_app, s.last_activity_at,
+            (SELECT COUNT(*) FROM message_log m WHERE m.phone_number = im.lid AND m.direction='inbound') masuk,
+            (SELECT COUNT(*) FROM message_log m WHERE m.phone_number = im.lid AND m.direction='outbound' AND m.status='sent') keluar
      FROM identity_map im
      LEFT JOIN sessions s ON s.phone_number = im.lid
-     ORDER BY im.last_seen_at DESC LIMIT ?`, [limit]);
+     ${where}
+     ORDER BY im.last_seen_at DESC LIMIT ?`, search ? [like, like, like, ...lids, limit] : [limit]);
+};
+
+const contactExists = (lid) => !!one('SELECT 1 x FROM identity_map WHERE lid = ?', [lid]);
 
 const failureBreakdown = () =>
   q(`SELECT status, COUNT(*) c FROM message_log
@@ -153,7 +165,11 @@ const failureBreakdown = () =>
      GROUP BY status ORDER BY c DESC`);
 
 const perApp = () =>
-  q(`SELECT COALESCE(app_name,'(gateway)') app,
+  // app_name kosong = pesan masuk yang belum dicatat app tujuannya; 'gateway' = pesan
+  // sistem gateway sendiri (menu pilihan, pemberitahuan). Dilabeli agar tidak membingungkan.
+  q(`SELECT CASE WHEN app_name IS NULL THEN 'Masuk (belum dirouting)'
+                 WHEN app_name = 'gateway' THEN 'Pesan sistem gateway'
+                 ELSE app_name END app,
             SUM(direction='inbound') masuk,
             SUM(direction='outbound' AND status='sent') keluar
      FROM message_log WHERE created_at >= datetime('now','-7 days')
@@ -164,4 +180,19 @@ const dailyOut = () =>
      WHERE direction='outbound' AND status='sent' AND created_at >= datetime('now','-14 days')
      GROUP BY d ORDER BY d`);
 
-module.exports = { open, stats, messages, clientIds, failuresByTarget, repeatedFailures, contacts, failureBreakdown, perApp, dailyOut };
+/** Pesan tertahan di antrean gateway (tabel held_messages). */
+const heldStats = () => {
+  const r = one('SELECT COUNT(*) c, MIN(created_at) oldest FROM held_messages');
+  return r ? { count: r.c || 0, oldest: r.oldest || null } : null;
+};
+
+/** Terkirim / gagal per klien wa-api, 7 hari — untuk tabel Integrasi. */
+const clientStats = () => {
+  if (!hasCol('client_id')) return {};
+  const rows = q(`SELECT client_id, SUM(status='sent') ok, SUM(status LIKE 'failed:%') gagal
+                  FROM message_log WHERE direction='outbound' AND client_id IS NOT NULL
+                    AND created_at >= datetime('now','-7 days') GROUP BY client_id`);
+  return Array.isArray(rows) ? Object.fromEntries(rows.map((r) => [r.client_id, r])) : {};
+};
+
+module.exports = { contactExists, heldStats, clientStats, open, stats, messages, clientIds, failuresByTarget, repeatedFailures, contacts, failureBreakdown, perApp, dailyOut };
