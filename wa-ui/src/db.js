@@ -195,4 +195,91 @@ const clientStats = () => {
   return Array.isArray(rows) ? Object.fromEntries(rows.map((r) => [r.client_id, r])) : {};
 };
 
-module.exports = { contactExists, heldStats, clientStats, open, stats, messages, clientIds, failuresByTarget, repeatedFailures, contacts, failureBreakdown, perApp, dailyOut };
+
+/**
+ * Deret waktu untuk grafik Ringkasan. range: '24j' (24 jam, per jam) atau '14h'
+ * (14 hari, per hari); keduanya memakai zona waktu operator (DAY_UTC_OFFSET_HOURS).
+ * app: '' = semua, '_none' = pesan masuk belum dirouting, selain itu = nama app.
+ * Mengembalikan semua keranjang waktu (yang kosong bernilai 0) agar grafiknya utuh.
+ */
+function appFilter(app) {
+  if (!app) return { sql: '', params: [] };
+  if (app === '_none') return { sql: ' AND app_name IS NULL', params: [] };
+  return { sql: ' AND app_name = ?', params: [app] };
+}
+const pad2 = (n) => String(n).padStart(2, '0');
+const isoLocal = (ms) => new Date(ms).toISOString();
+
+function series(range, app) {
+  const off = dayOffsetHours();
+  const nowLocal = Date.now() + off * 3600e3;
+  const hourly = range !== '14h';
+  const n = hourly ? 24 : 14;
+  const keys = [];
+  if (hourly) {
+    const base = Math.floor(nowLocal / 3600e3) * 3600e3;
+    for (let i = n - 1; i >= 0; i--) {
+      const t = isoLocal(base - i * 3600e3);
+      keys.push({ key: `${t.slice(0, 10)} ${t.slice(11, 13)}`, label: t.slice(11, 13), full: `${t.slice(8, 10)}/${t.slice(5, 7)} ${t.slice(11, 13)}:00` });
+    }
+  } else {
+    const base = Math.floor(nowLocal / 86400e3) * 86400e3;
+    for (let i = n - 1; i >= 0; i--) {
+      const t = isoLocal(base - i * 86400e3);
+      keys.push({ key: t.slice(0, 10), label: t.slice(8, 10), full: `${t.slice(8, 10)}/${t.slice(5, 7)}` });
+    }
+  }
+  const since = hourly
+    ? `datetime(strftime('%Y-%m-%d %H:00:00','now'),'-23 hours')`
+    : `datetime('now','${off >= 0 ? '+' : ''}${off} hours','start of day','-13 days','${-off >= 0 ? '+' : ''}${-off} hours')`;
+  const bucket = hourly
+    ? `strftime('%Y-%m-%d %H', created_at, '${off >= 0 ? '+' : ''}${off} hours')`
+    : `date(created_at, '${off >= 0 ? '+' : ''}${off} hours')`;
+  const f = appFilter(app);
+  const rows = q(
+    `SELECT ${bucket} b, SUM(direction='inbound') masuk,
+            SUM(direction='outbound' AND status='sent') keluar,
+            SUM(direction='outbound' AND status LIKE 'failed:%') gagal
+     FROM message_log WHERE created_at >= ${since}${f.sql} GROUP BY b`, f.params);
+  const m = new Map((Array.isArray(rows) ? rows : []).map((r) => [r.b, r]));
+  const out = keys.map((k) => {
+    const r = m.get(k.key) || {};
+    return { label: k.label, full: k.full, masuk: r.masuk || 0, keluar: r.keluar || 0, gagal: r.gagal || 0 };
+  });
+  const sum = (c) => out.reduce((a, x) => a + x[c], 0);
+  return {
+    range: hourly ? '24j' : '14h', unit: hourly ? 'jam' : 'hari', points: out,
+    total: { masuk: sum('masuk'), keluar: sum('keluar'), gagal: sum('gagal') },
+    avg: { masuk: sum('masuk') / n, keluar: sum('keluar') / n, gagal: sum('gagal') / n }
+  };
+}
+
+/** Pemakaian per aplikasi/layanan untuk periode grafik; mencakup semua aplikasi. */
+function usageByApp(range) {
+  const off = dayOffsetHours();
+  const since = range === '14h'
+    ? `datetime('now','${off >= 0 ? '+' : ''}${off} hours','start of day','-13 days','${-off >= 0 ? '+' : ''}${-off} hours')`
+    : `datetime('now','-24 hours')`;
+  const rows = q(
+    `SELECT app_name,
+            SUM(direction='inbound') masuk,
+            SUM(direction='outbound' AND status='sent') keluar,
+            SUM(direction='outbound' AND status LIKE 'failed:%') gagal
+     FROM message_log WHERE created_at >= ${since} GROUP BY app_name`);
+  return (Array.isArray(rows) ? rows : []).map((r) => ({
+    key: r.app_name === null ? '_none' : r.app_name,
+    app: r.app_name === null ? 'Masuk (belum dirouting)' : r.app_name === 'gateway' ? 'Pesan sistem gateway' : r.app_name,
+    masuk: r.masuk || 0, keluar: r.keluar || 0, gagal: r.gagal || 0
+  })).sort((a, b) => (b.masuk + b.keluar) - (a.masuk + a.keluar));
+}
+
+/** Pilihan aplikasi untuk filter grafik (30 hari terakhir). */
+const appChoices = () => {
+  const rows = q("SELECT DISTINCT app_name FROM message_log WHERE created_at >= datetime('now','-30 days')");
+  return (Array.isArray(rows) ? rows : []).map((r) => ({
+    key: r.app_name === null ? '_none' : r.app_name,
+    label: r.app_name === null ? 'Masuk (belum dirouting)' : r.app_name === 'gateway' ? 'Pesan sistem gateway' : r.app_name
+  })).sort((a, b) => a.label.localeCompare(b.label));
+};
+
+module.exports = { series, usageByApp, appChoices, contactExists, heldStats, clientStats, open, stats, messages, clientIds, failuresByTarget, repeatedFailures, contacts, failureBreakdown, perApp, dailyOut };

@@ -276,10 +276,13 @@ const server = http.createServer(async (req, res) => {
 
     if (p === '/' ) {
       const procs = await ops.pm2ListCached();
+      const range = url.searchParams.get('r') === '14h' ? '14h' : '24j';
+      const sel = (url.searchParams.get('app') || '').slice(0, 64);
       return html(pages.overview({
         current, pulse, stats: db.stats(), procs,
         dailyLimit: ops.readEnvValue(CFG.gatewayEnv, 'WARMUP_DAILY_LIMIT') || registry.editableFor('gateway').WARMUP_DAILY_LIMIT.def,
-        perApp: db.perApp(), daily: db.dailyOut(), repeated: arr(db.repeatedFailures()),
+        ser: db.series(range, sel), usage: db.usageByApp(range), apps: db.appChoices(), sel,
+        repeated: arr(db.repeatedFailures()),
         sys: await sysStatus(), gatewayLabel
       }));
     }
