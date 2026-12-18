@@ -68,6 +68,10 @@ function createRouter({ config, publishers, sessionStore, sendSystemMessage, get
   /** Teruskan pesan pengguna ke sebuah app, catat sebagai kandidat balasan, dan pasang pengawas balasan. */
   function forward(app, msg, { arm = true } = {}) {
     publishers.inboundApp(app, msg);
+    // Catat tujuan pesan masuk untuk statistik per aplikasi di panel. Memakai direction
+    // 'forward' (bukan 'inbound') supaya hitungan pesan masuk dan aturan "nomor pernah
+    // mengirim pesan" tidak berubah. Gagal mencatat tidak boleh menghalangi penerusan.
+    try { logMessage({ direction: 'forward', phone: msg.from, app, status: 'forwarded' }); } catch (e) { log.warn({ err: e.message }, 'Gagal mencatat penerusan'); }
     markForwarded(msg.from, app);
     if (arm) armReply(msg.from, msg);
   }
