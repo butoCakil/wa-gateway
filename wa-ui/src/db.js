@@ -27,19 +27,41 @@ function one(sql, params = []) {
   }
 }
 
+/**
+ * Awal "hari ini" menurut zona waktu operator. created_at di message_log
+ * disimpan UTC (CURRENT_TIMESTAMP), sedangkan batas harian gateway harus
+ * berganti pada tengah malam lokal. Offset (jam dari UTC) dibaca dari
+ * DAY_UTC_OFFSET_HOURS; bawaan 7 (WIB). Nilai harus sama dengan di gateway.
+ */
+function dayOffsetHours() {
+  const n = parseInt(process.env.DAY_UTC_OFFSET_HOURS || '', 10);
+  return Number.isFinite(n) && n >= -12 && n <= 14 ? n : 7;
+}
+const startOfToday = () => {
+  const h = dayOffsetHours();
+  return `datetime('now','${h >= 0 ? '+' : ''}${h} hours','start of day','${-h >= 0 ? '+' : ''}${-h} hours')`;
+};
+const localDate = (col) => {
+  const h = dayOffsetHours();
+  return `date(${col},'${h >= 0 ? '+' : ''}${h} hours')`;
+};
+
 const stats = () => ({
   sentToday: (one(
-    "SELECT COUNT(*) c FROM message_log WHERE direction='outbound' AND status='sent' AND created_at >= datetime('now','start of day')"
+    `SELECT COUNT(*) c FROM message_log WHERE direction='outbound' AND status='sent' AND created_at >= ${startOfToday()}`
   ) || {}).c || 0,
   failedToday: (one(
-    "SELECT COUNT(*) c FROM message_log WHERE direction='outbound' AND status LIKE 'failed:%' AND created_at >= datetime('now','start of day')"
+    `SELECT COUNT(*) c FROM message_log WHERE direction='outbound' AND status LIKE 'failed:%' AND created_at >= ${startOfToday()}`
   ) || {}).c || 0,
   inToday: (one(
-    "SELECT COUNT(*) c FROM message_log WHERE direction='inbound' AND created_at >= datetime('now','start of day')"
+    `SELECT COUNT(*) c FROM message_log WHERE direction='inbound' AND created_at >= ${startOfToday()}`
   ) || {}).c || 0,
   contacts: (one('SELECT COUNT(*) c FROM identity_map') || {}).c || 0,
   activeSessions: (one(
-    "SELECT COUNT(*) c FROM sessions WHERE active_app IS NOT NULL AND last_activity_at >= datetime('now','-30 minutes')"
+    // sessions.last_activity_at ditulis gateway dalam format ISO ('...T...Z'), jadi
+    // pembandingnya juga harus ISO; format datetime() SQLite (spasi) membuat
+    // semua sesi pada tanggal UTC yang sama ikut terhitung.
+    "SELECT COUNT(*) c FROM sessions WHERE active_app IS NOT NULL AND last_activity_at >= strftime('%Y-%m-%dT%H:%M:%fZ','now','-30 minutes')"
   ) || {}).c || 0,
   totalOut: (one("SELECT COUNT(*) c FROM message_log WHERE direction='outbound'") || {}).c || 0
 });
@@ -76,8 +98,8 @@ const perApp = () =>
      GROUP BY app ORDER BY (masuk+keluar) DESC`);
 
 const dailyOut = () =>
-  q(`SELECT date(created_at) d, COUNT(*) c FROM message_log
-     WHERE direction='outbound' AND status='sent' AND created_at >= datetime('now','-13 days')
+  q(`SELECT ${localDate('created_at')} d, COUNT(*) c FROM message_log
+     WHERE direction='outbound' AND status='sent' AND created_at >= datetime('now','-14 days')
      GROUP BY d ORDER BY d`);
 
 module.exports = { open, stats, messages, contacts, failureBreakdown, perApp, dailyOut };

@@ -106,9 +106,10 @@ const EDITABLE = {
   },
   SESSION_TTL_MINUTES: {
     label: 'Masa aktif sesi aplikasi (menit)',
-    type: 'int', min: 1, max: 1440,
-    help: 'Berapa lama sebuah nomor tetap terhubung ke aplikasi yang sama tanpa ' +
-          'ditanya ulang. Pengguna bisa berpindah kapan saja dengan /app.'
+    type: 'int', min: 0, max: 1440,
+    help: '0 = sesi menetap, tidak pernah kedaluwarsa (bawaan). Angka lain = berapa menit ' +
+          'sebuah nomor tetap terhubung ke aplikasi yang sama sebelum ditanya ulang. ' +
+          'Pengguna bisa berpindah kapan saja dengan /app.'
   },
   MENU_TTL_MINUTES: {
     label: 'Masa berlaku menu pilihan (menit)',
@@ -137,6 +138,13 @@ function validateValue(key, raw) {
     return { ok: true, value: String(n) };
   }
   return { ok: true, value: s };
+}
+
+/** Simpan batas kirim harian (dipakai form di halaman Kontrol). */
+function writeDailyLimit(envPath, raw) {
+  const v = validateValue('WARMUP_DAILY_LIMIT', raw);
+  if (!v.ok) return v;
+  return writeEnvValues(envPath, { WARMUP_DAILY_LIMIT: v.value });
 }
 
 // ---------- Penulisan .env yang aman ----------
@@ -318,6 +326,6 @@ module.exports = {
   normalisasiNomor: apistore.normalisasiNomor,
   pm2List, pm2Restart,
   readEnvValue, readEnvAll,
-  EDITABLE, validateValue, writeEnvValues,
+  EDITABLE, validateValue, writeEnvValues, writeDailyLimit,
   readApps, writeApps, APP_NAME_RE, generateToken
 };

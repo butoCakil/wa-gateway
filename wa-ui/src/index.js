@@ -58,6 +58,12 @@ const CFG = {
   botNumber: (process.env.BOT_NUMBER || '-').trim()
 };
 
+// Zona waktu "hari ini": satu sumber kebenaran = .env gateway (kecuali ditimpa di .env panel).
+if (!process.env.DAY_UTC_OFFSET_HOURS) {
+  const v = ops.readEnvValue(CFG.gatewayEnv, 'DAY_UTC_OFFSET_HOURS');
+  if (v) process.env.DAY_UTC_OFFSET_HOURS = v;
+}
+
 if (CFG.host === '0.0.0.0') {
   log.error('UI_BIND_HOST=0.0.0.0 tidak diizinkan. Gunakan IP Tailscale agar panel tidak terbuka ke jaringan lain.');
   process.exit(1);

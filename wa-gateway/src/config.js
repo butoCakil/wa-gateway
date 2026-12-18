@@ -80,6 +80,12 @@ module.exports = {
   replyWindowMinutes: intEnv('REPLY_WINDOW_MINUTES', 10),
   routePatterns,
   accountId: process.env.ACCOUNT_ID || 'default',
+  // Selisih jam zona waktu operator dari UTC, untuk menentukan pergantian "hari"
+  // pada batas kirim harian (bawaan 7 = WIB). Samakan dengan wa-ui dan wa-watchdog.
+  dayUtcOffsetHours: (() => {
+    const n = intEnv('DAY_UTC_OFFSET_HOURS', 7);
+    return n >= -12 && n <= 14 ? n : 7;
+  })(),
   // TTL menu pilihan aplikasi — sengaja LEBIH PENDEK dari session TTL,
   // supaya user tidak terjebak lama di prompt yang mungkin tidak ia pahami.
   menuTtlMinutes: intEnv('MENU_TTL_MINUTES', 10),
