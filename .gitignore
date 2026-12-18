@@ -45,6 +45,7 @@ data/
 *.db-shm
 state.json
 pulse.json
+contact-notes.json
 
 # --- Cadangan otomatis (dibuat panel & saat menyunting) ---
 *.bak-*

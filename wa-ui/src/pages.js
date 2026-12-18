@@ -1,4 +1,4 @@
-const { esc, layout, pulseStrip, statusClass } = require('./view');
+const { esc, layout, pulseStrip, statusClass, secretSpan } = require('./view');
 const db = require('./db');
 
 const fmtTime = (s) => (s ? new Date(s.includes('T') ? s : s.replace(' ', 'T') + 'Z').toLocaleString('id-ID') : '—');
@@ -46,8 +46,39 @@ const fmtTarget = (r) => {
   return `${esc(r.phone_number)}${nama}`;
 };
 
+/** Kartu kesehatan sistem di Ringkasan. */
+function healthCards(sys) {
+  const card = (k, v, cls, n) => `<div class="card"><div class="k">${esc(k)}</div>
+    <div class="v ${cls || ''}" style="font-size:18px">${v}</div><div class="n">${n || ''}</div></div>`;
+  const cards = [];
+  cards.push(card('MQTT (panel)', sys.mqtt ? 'tersambung' : 'terputus', sys.mqtt ? 'ok' : 'crit',
+    sys.mqtt ? 'panel menerima status gateway' : 'status gateway tidak bisa diterima panel'));
+  if (sys.api) {
+    if (sys.api.error) {
+      cards.push(card('wa-api', 'tidak terjangkau', 'crit', esc(sys.api.error)));
+    } else {
+      const bad = !sys.api.mqtt || sys.api.gateway_online === false;
+      cards.push(card('wa-api', bad ? 'bermasalah' : 'sehat', bad ? 'warn' : 'ok',
+        `MQTT ${sys.api.mqtt ? 'ya' : 'putus'} · gateway ${sys.api.gateway_online ? 'online' : 'offline'} · ${sys.api.clients ?? '?'} klien aktif`));
+    }
+  }
+  if (sys.dbSize != null) {
+    cards.push(card('Database gateway', `${(sys.dbSize / 1048576).toFixed(1)} MB`, '', 'ukuran berkas'));
+  }
+  if (sys.disk) {
+    const used = Math.round((1 - sys.disk.freeGb / sys.disk.totalGb) * 100);
+    cards.push(card('Disk', `${sys.disk.freeGb.toFixed(1)} GB kosong`, used >= 90 ? 'crit' : used >= 80 ? 'warn' : '',
+      `${used}% terpakai dari ${sys.disk.totalGb.toFixed(0)} GB`));
+  }
+  if (sys.held) {
+    cards.push(card('Pesan tertahan', String(sys.held.count), sys.held.count ? 'warn' : '',
+      sys.held.count ? `tertua ${fmtTime(sys.held.oldest)}` : 'tidak ada antrean'));
+  }
+  return `<h2>Kesehatan sistem</h2><div class="grid">${cards.join('')}</div>`;
+}
+
 /* ---------- Ringkasan ---------- */
-function overview({ current, pulse, stats, procs, dailyLimit, perApp, daily, repeated, gatewayLabel }) {
+function overview({ current, pulse, stats, procs, dailyLimit, perApp, daily, repeated, sys, gatewayLabel }) {
   const limit = dailyLimit === null ? null : parseInt(dailyLimit, 10);
   const unlimited = limit === 0 || limit === null;
   const pct = unlimited ? 0 : Math.min(100, Math.round((stats.sentToday / limit) * 100));
@@ -102,6 +133,8 @@ function overview({ current, pulse, stats, procs, dailyLimit, perApp, daily, rep
         <div class="n">${stats.activeSessions} sesi aktif</div></div>
     </div>
 
+    ${sys ? healthCards(sys) : ''}
+
     <h2>Pesan terkirim, 14 hari</h2>
     <div class="card"><div style="display:flex;gap:4px;align-items:flex-end;height:70px">${bars || '<span class="faint">Belum ada data</span>'}</div></div>
 
@@ -119,11 +152,11 @@ function overview({ current, pulse, stats, procs, dailyLimit, perApp, daily, rep
 }
 
 /* ---------- Lalu lintas pesan ---------- */
-function messages({ rows, filter, client, q, clients, byTarget, fails, gatewayLabel }) {
+function messages({ rows, filter, client, q, page, hasNext, clients, byTarget, fails, gatewayLabel }) {
   const qs = (o) => {
     const p = new URLSearchParams();
-    const v = { f: filter, client, q, ...o };
-    for (const [k, x] of Object.entries(v)) if (x && !(k === 'f' && x === 'all')) p.set(k, x);
+    const v = { f: filter, client, q, page: 1, ...o };
+    for (const [k, x] of Object.entries(v)) if (x && !(k === 'f' && x === 'all') && !(k === 'page' && Number(x) <= 1)) p.set(k, x);
     const t = p.toString();
     return '/messages' + (t ? '?' + t : '');
   };
@@ -169,10 +202,14 @@ function messages({ rows, filter, client, q, clients, byTarget, fails, gatewayLa
         ${(clients || []).map((c) => `<option value="${esc(c)}" ${c === client ? 'selected' : ''}>${esc(c)}</option>`).join('')}
       </select>
       <button class="btn" type="submit">Terapkan</button>
-      ${client || q ? `<a href="${esc(qs({ client: '', q: '' }))}">hapus filter</a>` : ''}
+      ${client || q ? `<a href="${esc(qs({ client: '', q: '', page: 1 }))}">hapus filter</a>` : ''}
     </form>
     ${!hasClientData ? '<div class="note">Kolom <b>Klien</b> terisi untuk pesan keluar yang dikirim setelah gateway versi baru dijalankan; pesan lama tampil <span class="faint">—</span>.</div>' : ''}
     ${body}
+    ${page > 1 || hasNext ? `<div class="row" style="margin:10px 0;gap:14px">
+      ${page > 1 ? `<a href="${esc(qs({ page: page - 1 }))}">← lebih baru</a>` : ''}
+      <span class="faint">halaman ${page}</span>
+      ${hasNext ? `<a href="${esc(qs({ page: page + 1 }))}">lebih lama →</a>` : ''}</div>` : ''}
     ${failRows ? `<h2>Penyebab kegagalan, 7 hari</h2>
       <div class="wrapper"><table><thead><tr><th>Penyebab</th><th>Jumlah</th></tr></thead>
       <tbody>${failRows}</tbody></table></div>` : ''}
@@ -187,23 +224,38 @@ function messages({ rows, filter, client, q, clients, byTarget, fails, gatewayLa
 }
 
 /* ---------- Kontak ---------- */
-function contacts({ rows, gatewayLabel }) {
+function contacts({ rows, search, notes, flash, gatewayLabel }) {
   const body = rows.length
     ? `<div class="wrapper"><table>
-        <thead><tr><th>Nomor</th><th>Nama</th><th>Aplikasi aktif</th><th>Terakhir terlihat</th><th>LID</th></tr></thead>
+        <thead><tr><th>Nomor</th><th>Nama WhatsApp</th><th>Catatan</th><th>Aplikasi aktif</th><th>Pesan</th><th>Terakhir terlihat</th></tr></thead>
         <tbody>${rows.map((r) => `<tr>
-          <td>${r.real_phone ? esc(r.real_phone) : '<span class="faint">tidak tersedia</span>'}</td>
+          <td>${r.real_phone ? esc(r.real_phone) : '<span class="faint">tidak tersedia</span>'}
+            <br><span class="faint mono" style="font-size:10px">${esc(r.lid)}</span></td>
           <td>${r.push_name ? esc(r.push_name) : '<span class="faint">—</span>'}</td>
+          <td><form method="post" action="/contacts/note" class="row" style="margin:0;gap:4px;flex-wrap:nowrap">
+            <input type="hidden" name="lid" value="${esc(r.lid)}">
+            <input type="text" name="note" value="${esc((notes || {})[r.lid] || '')}" maxlength="120"
+                   placeholder="tambah catatan" style="width:150px">
+            <button class="btn" type="submit">Simpan</button></form></td>
           <td>${r.active_app ? `<span class="tag out">${esc(r.active_app)}</span>` : '<span class="faint">—</span>'}</td>
-          <td>${fmtTime(r.last_seen_at)}</td>
-          <td class="faint">${esc(r.lid)}</td></tr>`).join('')}</tbody></table></div>`
-    : '<div class="wrapper"><div class="empty">Belum ada kontak. Kontak tercatat setelah seseorang mengirim pesan ke gateway.</div></div>';
+          <td><a href="/messages?q=${encodeURIComponent(r.real_phone || r.lid)}">${r.masuk || 0} masuk · ${r.keluar || 0} keluar</a></td>
+          <td>${fmtTime(r.last_seen_at)}</td></tr>`).join('')}</tbody></table></div>`
+    : `<div class="wrapper"><div class="empty">${search ? 'Tidak ada kontak yang cocok.' : 'Belum ada kontak. Kontak tercatat setelah seseorang mengirim pesan ke gateway.'}</div></div>`;
 
   return layout({
     title: 'Kontak', active: '/contacts', gatewayLabel,
     body: `<h1>Kontak</h1>
     <p class="sub">Setiap orang yang pernah menghubungi gateway, beserta aplikasi yang sedang melayaninya.</p>
+    ${flash ? `<div class="flash ${flash.ok ? '' : 'bad'}">${esc(flash.msg)}</div>` : ''}
+    <form method="get" action="/contacts" class="row" style="margin:0 0 10px">
+      <input type="text" name="q" value="${esc(search || '')}" placeholder="Cari nomor, nama, atau LID" style="width:240px">
+      <button class="btn" type="submit">Cari</button>
+      ${search ? '<a href="/contacts">hapus pencarian</a>' : ''}
+    </form>
     ${body}
+    <div class="note"><b>Nama</b> berasal dari profil WhatsApp pengirim; bisa kosong atau berisi simbol
+    (mis. "??", "~"). Gunakan kolom <b>Catatan</b> untuk menandai siapa orangnya. Catatan disimpan di berkas
+    panel, bukan di database gateway, dan tidak memengaruhi pengiriman pesan.</div>
     <div class="note">WhatsApp kini memakai <b>LID</b> sebagai penanda percakapan dan menyembunyikan nomor
     telepon. Gateway menyimpan pasangannya saat nomor masih terkirim, sehingga nomor tetap dikenali
     walau WhatsApp berhenti mengirimkannya.</div>`
@@ -211,7 +263,7 @@ function contacts({ rows, gatewayLabel }) {
 }
 
 /* ---------- Pemindaian QR ---------- */
-function pairing({ current, qrSvg, qrAt, gatewayLabel }) {
+function pairing({ current, qrSvg, qrAt, authCmd, gatewayLabel }) {
   let panel;
   if (qrSvg) {
     panel = `<div class="qr">${qrSvg}</div>
@@ -235,9 +287,9 @@ function pairing({ current, qrSvg, qrAt, gatewayLabel }) {
     ${current.status === 'offline' && current.reason === 'logged-out'
       ? `<h2>Sesi keluar</h2>
         <div class="note"><b>Sesi lama sudah tidak berlaku.</b> Kode QR baru hanya muncul setelah
-        data sesi lama dihapus. Jalankan di X200MA:
+        data sesi lama dihapus. Jalankan di server gateway:
         <pre>pm2 stop wa-gateway
-rm -rf ~/wa-gateway/auth_session/*
+${esc(authCmd)}
 pm2 start wa-gateway</pre>
         Kode QR akan muncul di halaman ini beberapa detik kemudian.</div>` : ''}`
   });
@@ -407,15 +459,38 @@ function config({ services, hardcoded, flash, gatewayLabel }) {
 }
 
 /* ---------- Integrasi (klien API) ---------- */
-function integrations({ clients, flash, newToken, apiBase, botNumber, gatewayLabel }) {
+const SECRET_PARAM_RE = /([?&](?:token|key|secret|apikey|api_key|password)=)([^&\s]+)/gi;
+
+/** URL dengan parameter rahasia disamarkan; tombol "tampilkan" membuka nilai lengkap. */
+function urlWithSecrets(u) {
+  const full = String(u);
+  SECRET_PARAM_RE.lastIndex = 0;
+  if (!SECRET_PARAM_RE.test(full)) return `<span class="faint">${esc(full)}</span>`;
+  const mask = full.replace(SECRET_PARAM_RE, (m, pre, val) => `${pre}${val.slice(0, 4)}…`);
+  return secretSpan(full, mask);
+}
+
+function integrations({ clients, stats, flash, newToken, apiBase, botNumber, gatewayLabel }) {
   const rows = clients.map((c) => {
-    const nomor = (c.numbers || []).join(', ') || '<span class="faint">belum ada</span>';
+    const adaNomor = (c.numbers || []).length > 0;
+    const nomor = adaNomor
+      ? esc(c.numbers.join(', '))
+      : c.route_check_url
+        ? '<span class="faint">lewat route check</span>'
+        : '<span class="faint">belum ada</span>';
+    // Klien ber-webhook tanpa nomor dan tanpa route check tidak akan pernah
+    // menerima pesan masuk (tidak ada cara mengenali nomor miliknya).
+    const peringatan = c.enabled !== false && c.webhook_url && !adaNomor && !c.route_check_url
+      ? '<br><span class="tag bad">pesan masuk tidak akan sampai</span><br><span class="faint" style="font-size:11px">isi nomor atau route check lewat Ubah</span>' : '';
+    const st = (stats || {})[c.id];
     return `<tr>
       <td><b>${esc(c.label)}</b><br><span class="faint">${esc(c.id)}</span></td>
-      <td>${c.enabled === false ? '<span class="tag bad">nonaktif</span>' : '<span class="tag out">aktif</span>'}</td>
-      <td class="faint">${esc(c.token_prefix || '?')}…</td>
-      <td>${nomor}</td>
-      <td>${c.webhook_url ? `<span class="faint">${esc(c.webhook_url)}</span>` : '<span class="faint">— (kirim saja)</span>'}${c.payload_format === 'fonnte_like' ? ' <span class="tag dim">fonnte_like</span>' : ''}</td>
+      <td data-l="Status">${c.enabled === false ? '<span class="tag bad">nonaktif</span>' : '<span class="tag out">aktif</span>'}</td>
+      <td class="faint" data-l="Token">${esc(c.token_prefix || '?')}…</td>
+      <td data-l="Nomor">${nomor}${peringatan}</td>
+      <td data-l="Webhook">${c.webhook_url ? urlWithSecrets(c.webhook_url) : '<span class="faint">— (kirim saja)</span>'}${c.payload_format === 'fonnte_like' ? ' <span class="tag dim">fonnte_like</span>' : ''}
+        ${c.route_check_url ? `<br><span class="faint" style="font-size:11px">route check:</span> ${urlWithSecrets(c.route_check_url)}` : ''}</td>
+      <td data-l="7 hari">${st ? `${st.ok || 0} terkirim<br>${st.gagal ? `<a href="/messages?f=fail&client=${encodeURIComponent(c.id)}" style="color:var(--crit)">${st.gagal} gagal</a>` : '0 gagal'}` : '<span class="faint">—</span>'}</td>
       <td class="row" style="gap:5px">
         <form method="post" action="/integrations/token" style="margin:0">
           <input type="hidden" name="id" value="${esc(c.id)}">
@@ -449,9 +524,34 @@ function integrations({ clients, flash, newToken, apiBase, botNumber, gatewayLab
 
     <h2>Aplikasi terhubung</h2>
     <div class="wrapper">${clients.length
-      ? `<table><thead><tr><th>Aplikasi</th><th>Status</th><th>Token</th><th>Nomor</th><th>Webhook</th><th></th></tr></thead>
+      ? `<table class="cfg"><thead><tr><th>Aplikasi</th><th>Status</th><th>Token</th><th>Nomor</th><th>Webhook</th><th>7 hari</th><th></th></tr></thead>
          <tbody>${rows}</tbody></table>`
       : '<div class="empty">Belum ada aplikasi terhubung. Tambahkan di bawah.</div>'}</div>
+
+    ${clients.length ? `<h2>Ubah aplikasi</h2>
+    ${clients.map((c) => `<details class="card" style="margin-bottom:8px">
+      <summary style="cursor:pointer"><b>${esc(c.label)}</b> <span class="faint">${esc(c.id)}</span></summary>
+      <form method="post" action="/integrations/edit" style="margin-top:12px">
+        <input type="hidden" name="id" value="${esc(c.id)}">
+        <div style="margin-bottom:8px"><input type="text" name="label" value="${esc(c.label)}" maxlength="60" required style="width:100%;max-width:560px"
+          placeholder="Nama tampilan"></div>
+        <div style="margin-bottom:8px"><input type="text" name="numbers" value="${esc((c.numbers || []).join(', '))}" style="width:100%;max-width:560px"
+          placeholder="Nomor penerima, pisahkan koma"></div>
+        <div style="margin-bottom:8px"><input type="text" name="webhook_url" value="${esc(c.webhook_url || '')}" style="width:100%;max-width:560px"
+          placeholder="Webhook URL (kosong = hanya mengirim)"></div>
+        <div style="margin-bottom:8px"><input type="text" name="route_check_url" value="${esc(c.route_check_url || '')}" style="width:100%;max-width:560px"
+          placeholder="Route check URL (opsional)"></div>
+        <div style="margin-bottom:8px"><input type="text" name="media_base_url" value="${esc(c.media_base_url || '')}" style="width:100%;max-width:560px"
+          placeholder="Alamat dasar media_url (opsional, mis. http://100.x.x.x:8093)"></div>
+        <div class="row" style="margin-bottom:10px;gap:8px">
+          <select name="payload_format" style="width:220px">
+            <option value="generic" ${c.payload_format === 'fonnte_like' ? '' : 'selected'}>generic</option>
+            <option value="fonnte_like" ${c.payload_format === 'fonnte_like' ? 'selected' : ''}>fonnte_like</option>
+          </select>
+          <span class="faint" style="font-size:12px">Token tidak berubah; gunakan "Token baru" untuk menggantinya.</span>
+        </div>
+        <button class="btn" type="submit">Simpan perubahan</button>
+      </form></details>`).join('')}` : ''}
 
     <h2>Tambah aplikasi</h2>
     <div class="card">
@@ -622,15 +722,19 @@ sudo tailscale up</pre>
 
 /* ---------- Kontrol ---------- */
 function control({ procs, dailyLimit, allowed, flash, gatewayLabel }) {
-  const rows = (procs || []).filter((p) => allowed.includes(p.name)).map((p) => `<tr>
+  const rows = (procs || []).map((p) => `<tr>
       <td>${esc(p.name)}</td>
       <td><span class="tag ${p.status === 'online' ? 'out' : 'bad'}">${esc(p.status)}</span></td>
-      <td>${fmtDur(p.uptimeMs)}</td>
-      <td><form method="post" action="/control/restart" style="margin:0">
-        <input type="hidden" name="name" value="${esc(p.name)}">
-        <button class="btn warn" type="submit"
-          onclick="return confirm('Jalankan ulang ${esc(p.name)}? Layanan terputus beberapa detik.')">
-          Jalankan ulang</button></form></td></tr>`).join('');
+      <td>${fmtDur(p.uptimeMs)}</td><td>${p.restarts}</td>
+      <td>${allowed.includes(p.name)
+        ? `<form method="post" action="/control/restart" style="margin:0">
+            <input type="hidden" name="name" value="${esc(p.name)}">
+            <button class="btn warn" type="submit"
+              onclick="return confirm('Jalankan ulang ${esc(p.name)}? Layanan terputus beberapa detik.')">
+              Jalankan ulang</button></form>`
+        : '<span class="faint" style="font-size:12px">tidak diizinkan dari panel<br>(tambahkan ke PM2_APPS)</span>'}</td>
+      <td class="row" style="gap:6px"><a href="/control/logs?name=${encodeURIComponent(p.name)}">log</a>
+        <a href="/control/logs?name=${encodeURIComponent(p.name)}&kind=err">log error</a></td></tr>`).join('');
 
   const limit = dailyLimit === null ? '' : dailyLimit;
 
@@ -640,9 +744,9 @@ function control({ procs, dailyLimit, allowed, flash, gatewayLabel }) {
     <p class="sub">Tindakan yang mengubah keadaan sistem. Gunakan dengan sadar.</p>
     ${flash ? `<div class="flash ${flash.ok ? '' : 'bad'}">${esc(flash.msg)}</div>` : ''}
 
-    <h2>Jalankan ulang proses</h2>
+    <h2>Proses</h2>
     <div class="wrapper">${rows
-      ? `<table><thead><tr><th>Proses</th><th>Status</th><th>Aktif</th><th></th></tr></thead><tbody>${rows}</tbody></table>`
+      ? `<table><thead><tr><th>Proses</th><th>Status</th><th>Aktif</th><th>Restart</th><th></th><th>Log (baca-saja)</th></tr></thead><tbody>${rows}</tbody></table>`
       : '<div class="empty">Daftar proses tidak terbaca.</div>'}</div>
     <div class="note">Menjalankan ulang <b>wa-gateway</b> memutus WhatsApp beberapa detik. Pesan yang
     sedang dalam antrean akan dikirim ulang setelah tersambung kembali. Pemindaian QR
@@ -656,4 +760,22 @@ function control({ procs, dailyLimit, allowed, flash, gatewayLabel }) {
   });
 }
 
-module.exports = { overview, messages, contacts, pairing, apps, integrations, config, control };
+/* ---------- Log proses ---------- */
+function logs({ name, kind, result, gatewayLabel }) {
+  const body = result.ok
+    ? (result.lines.length
+        ? `<pre style="max-height:70vh;overflow:auto;white-space:pre-wrap;word-break:break-word;font-size:12px">${result.lines.map(esc).join('\n')}</pre>`
+        : '<div class="empty">Log kosong.</div>')
+    : `<div class="empty">${esc(result.msg)}</div>`;
+  const other = kind === 'err' ? 'log biasa' : 'log error';
+  return layout({
+    title: `Log ${name}`, active: '/control', gatewayLabel,
+    body: `<h1>Log ${esc(name)}</h1>
+    <p class="sub">${kind === 'err' ? 'Log error' : 'Log keluaran'} · 100 baris terakhir${result.ok ? ` · ${esc(result.file)}` : ''}.
+    Token dan kode panjang disamarkan. <a href="/control/logs?name=${encodeURIComponent(name)}${kind === 'err' ? '' : '&kind=err'}">Lihat ${other}</a>
+    · <a href="/control">kembali ke Kontrol</a></p>
+    ${body}`
+  });
+}
+
+module.exports = { logs, overview, messages, contacts, pairing, apps, integrations, config, control };
