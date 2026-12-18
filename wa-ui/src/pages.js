@@ -82,7 +82,7 @@ function healthCards(sys) {
 const nf = (n) => Number(n).toLocaleString('id-ID', { maximumFractionDigits: 1 });
 
 function trafficChart(ser) {
-  const W = 720, H = 230, L = 38, R = 14, T = 14, B = 26;
+  const W = 720, H = 240, L = 46, R = 16, T = 14, B = 30;
   const pts = ser.points, n = pts.length;
   const peak = Math.max(1, ...pts.map((x) => Math.max(x.masuk, x.keluar)), ser.avg.masuk, ser.avg.keluar);
   const step = Math.pow(10, Math.floor(Math.log10(peak)));
@@ -94,11 +94,11 @@ function trafficChart(ser) {
   const grid = [0, 0.25, 0.5, 0.75, 1].map((f) => {
     const v = top * f;
     return `<line x1="${L}" x2="${W - R}" y1="${y(v).toFixed(1)}" y2="${y(v).toFixed(1)}" stroke="var(--line)" stroke-width="1"/>
-      <text x="${L - 6}" y="${(y(v) + 3).toFixed(1)}" text-anchor="end" fill="var(--ink-faint)" font-size="10" font-family="var(--mono)">${nf(v)}</text>`;
+      <text x="${L - 6}" y="${(y(v) + 3).toFixed(1)}" text-anchor="end" fill="var(--ink-faint)" font-size="13" font-family="var(--mono)">${nf(v)}</text>`;
   }).join('');
   const every = n > 14 ? 3 : 1;
   const xl = pts.map((d, i) => (i % every === 0 || i === n - 1)
-    ? `<text x="${x(i).toFixed(1)}" y="${H - 8}" text-anchor="middle" fill="var(--ink-faint)" font-size="10" font-family="var(--mono)">${esc(d.label)}</text>` : '').join('');
+    ? `<text x="${x(i).toFixed(1)}" y="${H - 9}" text-anchor="middle" fill="var(--ink-faint)" font-size="13" font-family="var(--mono)">${esc(d.label)}</text>` : '').join('');
   const dots = (k, c) => pts.map((d, i) => `<circle cx="${x(i).toFixed(1)}" cy="${y(d[k]).toFixed(1)}" r="3" fill="${c}">
       <title>${esc(d.full)} — masuk ${d.masuk}, keluar ${d.keluar}, gagal ${d.gagal}</title></circle>`).join('');
   const avgLine = (k, c) => `<line x1="${L}" x2="${W - R}" y1="${y(ser.avg[k]).toFixed(1)}" y2="${y(ser.avg[k]).toFixed(1)}"
@@ -127,18 +127,26 @@ function trafficSection({ ser, usage, apps, sel }) {
     `<a href="${esc(href({ r: k }))}" class="${ser.range === k ? 'on' : ''}">${l}</a>`).join('');
   const selLabel = !sel ? 'Semua aplikasi' : ((apps || []).find((a) => a.key === sel) || { label: sel }).label;
   const opts = [`<option value="">Semua aplikasi</option>`].concat((apps || []).map((a) =>
-    `<option value="${esc(a.key)}"${a.key === sel ? ' selected' : ''}>${esc(a.label)}</option>`)).join('');
+    `<option value="${esc(a.key)}"${a.key === sel ? ' selected' : ''}>${esc(a.label)}${a.label !== a.key && a.key !== 'gateway' ? ` (${esc(a.key)})` : ''}</option>`)).join('');
 
-  const totalAll = usage.reduce((a, u) => ({ masuk: a.masuk + u.masuk, keluar: a.keluar + u.keluar, gagal: a.gagal + u.gagal }),
-    { masuk: 0, keluar: 0, gagal: 0 });
+  // Satu baris per aplikasi terdaftar (juga yang belum punya lalu lintas), lalu yang pernah muncul di log.
+  const byKey = new Map(usage.apps.map((u) => [u.key, u]));
+  const list = (apps || []).map((a) => ({ ...a, ...(byKey.get(a.key) || { masuk: 0, keluar: 0, gagal: 0 }) }));
+  const sumFwd = list.reduce((n, u) => n + u.masuk, 0);
+  const totalAll = { masuk: usage.inboundTotal, keluar: list.reduce((n, u) => n + u.keluar, 0), gagal: list.reduce((n, u) => n + u.gagal, 0) };
   const grand = Math.max(1, totalAll.masuk + totalAll.keluar);
-  const rows = usage.map((u) => {
+  const rows = list.map((u) => {
     const t = u.masuk + u.keluar;
-    return `<tr><td><a href="${esc(href({ app: u.key }))}">${esc(u.app)}</a></td>
+    return `<tr><td><a href="${esc(href({ app: u.key }))}">${esc(u.label)}</a>
+        ${u.label !== u.key && u.key !== 'gateway' ? `<br><span class="faint">${esc(u.key)}</span>` : ''}${u.registered ? '' : ' <span class="faint">(tidak terdaftar)</span>'}</td>
       <td data-l="Masuk">${u.masuk}</td><td data-l="Keluar">${u.keluar}</td>
       <td data-l="Gagal">${u.gagal ? `<span class="tag bad">${u.gagal}</span>` : 0}</td>
       <td data-l="Porsi">${Math.round((t / grand) * 100)}%</td></tr>`;
   }).join('');
+  const selisih = Math.max(0, usage.inboundTotal - sumFwd);
+  const noteFwd = usage.inboundTotal > 0 && sumFwd === 0
+    ? `<div class="note" style="margin-top:8px">Tujuan pesan masuk baru dicatat sejak gateway versi terbaru dipasang,
+        jadi kolom Masuk per aplikasi masih kosong untuk data lama.</div>` : '';
   const peak = ser.points.reduce((m, d) => (d.masuk + d.keluar > m.masuk + m.keluar ? d : m), ser.points[0] || { masuk: 0, keluar: 0, full: '-' });
   const per = ser.range === '24j' ? '24 jam terakhir' : '14 hari terakhir';
 
@@ -172,9 +180,11 @@ function trafficSection({ ser, usage, apps, sel }) {
     <h3 style="margin:16px 0 6px;font-size:14px">Pemakaian per aplikasi/layanan, ${per}</h3>
     <div class="wrapper">${rows
       ? `<table class="cfg"><thead><tr><th>Aplikasi</th><th>Masuk</th><th>Keluar</th><th>Gagal</th><th>Porsi</th></tr></thead>
-         <tbody>${rows}<tr><td><b>Semua aplikasi</b></td><td data-l="Masuk"><b>${totalAll.masuk}</b></td>
+         <tbody>${rows}${selisih ? `<tr><td><span class="faint">Masuk, tujuan tak tercatat</span></td><td data-l="Masuk">${selisih}</td>
+         <td data-l="Keluar">0</td><td data-l="Gagal">0</td><td data-l="Porsi">—</td></tr>` : ''}
+         <tr><td><b>Semua aplikasi</b></td><td data-l="Masuk"><b>${totalAll.masuk}</b></td>
          <td data-l="Keluar"><b>${totalAll.keluar}</b></td><td data-l="Gagal"><b>${totalAll.gagal}</b></td><td data-l="Porsi">100%</td></tr></tbody></table>`
-      : '<div class="empty">Belum ada lalu lintas pada periode ini.</div>'}</div>`;
+      : '<div class="empty">Belum ada aplikasi terdaftar.</div>'}</div>${noteFwd}`;
 }
 
 /* ---------- Ringkasan ---------- */
@@ -254,7 +264,7 @@ function messages({ rows, filter, client, q, page, hasNext, clients, byTarget, f
           const kontak = `${esc(r.phone_number)}${r.push_name || r.real_phone
             ? `<br><span class="faint">${esc([r.push_name, r.real_phone].filter(Boolean).join(' · '))}</span>` : ''}`;
           return `<tr><td>${fmtTime(r.created_at)}</td>
-            <td><span class="tag ${r.direction === 'inbound' ? 'in' : 'out'}">${r.direction === 'inbound' ? 'masuk' : 'keluar'}</span></td>
+            <td><span class="tag ${r.direction === 'outbound' ? 'out' : 'in'}">${r.direction === 'inbound' ? 'masuk' : r.direction === 'forward' ? 'diteruskan' : 'keluar'}</span></td>
             <td>${kontak}</td>
             <td>${r.app_name ? esc(r.app_name) : '<span class="faint">gateway</span>'}</td>
             <td>${r.client_id ? esc(r.client_id) : '<span class="faint">—</span>'}</td>
@@ -276,7 +286,7 @@ function messages({ rows, filter, client, q, page, hasNext, clients, byTarget, f
     title: 'Lalu lintas pesan', active: '/messages', gatewayLabel,
     body: `<h1>Lalu lintas pesan</h1>
     <p class="sub">Catatan metadata: waktu, arah, kontak, dan hasil pengiriman. Isi pesan tidak disimpan.</p>
-    <div class="filters">${f('all', 'Semua')}${f('in', 'Masuk')}${f('out', 'Keluar')}${f('fail', 'Gagal')}</div>
+    <div class="filters">${f('all', 'Semua')}${f('in', 'Masuk')}${f('out', 'Keluar')}${f('fail', 'Gagal')}${f('fwd', 'Diteruskan')}</div>
     <form method="get" action="/messages" class="row" style="margin:10px 0">
       <input type="hidden" name="f" value="${esc(filter)}">
       <input type="text" name="q" value="${esc(q || '')}" placeholder="Cari nomor atau nama" style="width:210px">

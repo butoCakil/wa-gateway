@@ -274,6 +274,14 @@ const server = http.createServer(async (req, res) => {
       try { pendingHtml = pendingBanner(await pendingRestarts()); } catch { pendingHtml = ''; }
     }
 
+    const appOptions = () => {
+      const reg = ops.readApps(CFG.gatewayEnv).map((a) => ({ key: a.name, label: a.label, registered: true }));
+      const known = new Set(reg.map((a) => a.key));
+      const extra = arr(db.appsSeen()).filter((n) => !known.has(n))
+        .map((n) => ({ key: n, label: n === 'gateway' ? 'Pesan sistem gateway' : n, registered: false }));
+      return reg.concat(extra);
+    };
+
     if (p === '/' ) {
       const procs = await ops.pm2ListCached();
       const range = url.searchParams.get('r') === '14h' ? '14h' : '24j';
@@ -281,14 +289,14 @@ const server = http.createServer(async (req, res) => {
       return html(pages.overview({
         current, pulse, stats: db.stats(), procs,
         dailyLimit: ops.readEnvValue(CFG.gatewayEnv, 'WARMUP_DAILY_LIMIT') || registry.editableFor('gateway').WARMUP_DAILY_LIMIT.def,
-        ser: db.series(range, sel), usage: db.usageByApp(range), apps: db.appChoices(), sel,
+        ser: db.series(range, sel), usage: db.usageByApp(range), apps: appOptions(), sel,
         repeated: arr(db.repeatedFailures()),
         sys: await sysStatus(), gatewayLabel
       }));
     }
 
     if (p === '/messages') {
-      const f = ['all', 'in', 'out', 'fail'].includes(url.searchParams.get('f')) ? url.searchParams.get('f') : 'all';
+      const f = ['all', 'in', 'out', 'fail', 'fwd'].includes(url.searchParams.get('f')) ? url.searchParams.get('f') : 'all';
       const client = (url.searchParams.get('client') || '').trim().slice(0, 64);
       const qtext = (url.searchParams.get('q') || '').trim().slice(0, 64);
       const PAGE = 100;

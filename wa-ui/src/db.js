@@ -91,8 +91,10 @@ const messages = (limit = 100, opts = {}) => {
   const where = [];
   const params = [];
   if (o.filter === 'in') where.push("m.direction='inbound'");
+  else if (o.filter === 'fwd') where.push("m.direction='forward'");
   else if (o.filter === 'out') where.push("m.direction='outbound'");
   else if (o.filter === 'fail') where.push("m.status LIKE 'failed:%'");
+  if (o.filter !== 'fwd') where.push("m.direction != 'forward'"); // baris penerusan hanya untuk statistik
   if (o.client && hasCol('client_id')) { where.push('m.client_id = ?'); params.push(o.client); }
   if (o.q) {
     where.push(`(m.phone_number LIKE ? OR EXISTS (SELECT 1 FROM identity_map im WHERE ${MATCH_IDENTITY}
@@ -237,7 +239,7 @@ function series(range, app) {
     : `date(created_at, '${off >= 0 ? '+' : ''}${off} hours')`;
   const f = appFilter(app);
   const rows = q(
-    `SELECT ${bucket} b, SUM(direction='inbound') masuk,
+    `SELECT ${bucket} b, SUM(direction='${app ? 'forward' : 'inbound'}') masuk,
             SUM(direction='outbound' AND status='sent') keluar,
             SUM(direction='outbound' AND status LIKE 'failed:%') gagal
      FROM message_log WHERE created_at >= ${since}${f.sql} GROUP BY b`, f.params);
@@ -254,7 +256,12 @@ function series(range, app) {
   };
 }
 
-/** Pemakaian per aplikasi/layanan untuk periode grafik; mencakup semua aplikasi. */
+/**
+ * Pemakaian per aplikasi untuk periode grafik. Pesan masuk per aplikasi dihitung dari
+ * baris direction='forward' (dicatat gateway saat pesan diteruskan); keluar dan gagal
+ * dari baris outbound. Mengembalikan juga total pesan masuk (baris 'inbound') sebagai
+ * pembanding, karena satu pesan masuk bisa diteruskan ke beberapa aplikasi.
+ */
 function usageByApp(range) {
   const off = dayOffsetHours();
   const since = range === '14h'
@@ -262,24 +269,23 @@ function usageByApp(range) {
     : `datetime('now','-24 hours')`;
   const rows = q(
     `SELECT app_name,
-            SUM(direction='inbound') masuk,
+            SUM(direction='forward') masuk,
             SUM(direction='outbound' AND status='sent') keluar,
             SUM(direction='outbound' AND status LIKE 'failed:%') gagal
-     FROM message_log WHERE created_at >= ${since} GROUP BY app_name`);
-  return (Array.isArray(rows) ? rows : []).map((r) => ({
-    key: r.app_name === null ? '_none' : r.app_name,
-    app: r.app_name === null ? 'Masuk (belum dirouting)' : r.app_name === 'gateway' ? 'Pesan sistem gateway' : r.app_name,
-    masuk: r.masuk || 0, keluar: r.keluar || 0, gagal: r.gagal || 0
-  })).sort((a, b) => (b.masuk + b.keluar) - (a.masuk + a.keluar));
+     FROM message_log WHERE created_at >= ${since} AND app_name IS NOT NULL GROUP BY app_name`);
+  const tot = one(`SELECT SUM(direction='inbound') masuk FROM message_log WHERE created_at >= ${since}`) || {};
+  return {
+    apps: (Array.isArray(rows) ? rows : []).map((r) => ({
+      key: r.app_name, masuk: r.masuk || 0, keluar: r.keluar || 0, gagal: r.gagal || 0
+    })),
+    inboundTotal: tot.masuk || 0
+  };
 }
 
-/** Pilihan aplikasi untuk filter grafik (30 hari terakhir). */
-const appChoices = () => {
-  const rows = q("SELECT DISTINCT app_name FROM message_log WHERE created_at >= datetime('now','-30 days')");
-  return (Array.isArray(rows) ? rows : []).map((r) => ({
-    key: r.app_name === null ? '_none' : r.app_name,
-    label: r.app_name === null ? 'Masuk (belum dirouting)' : r.app_name === 'gateway' ? 'Pesan sistem gateway' : r.app_name
-  })).sort((a, b) => a.label.localeCompare(b.label));
+/** Nama app yang pernah muncul di log 30 hari terakhir (untuk melengkapi daftar terdaftar). */
+const appsSeen = () => {
+  const rows = q("SELECT DISTINCT app_name FROM message_log WHERE app_name IS NOT NULL AND created_at >= datetime('now','-30 days')");
+  return (Array.isArray(rows) ? rows : []).map((r) => r.app_name);
 };
 
-module.exports = { series, usageByApp, appChoices, contactExists, heldStats, clientStats, open, stats, messages, clientIds, failuresByTarget, repeatedFailures, contacts, failureBreakdown, perApp, dailyOut };
+module.exports = { series, usageByApp, appsSeen, contactExists, heldStats, clientStats, open, stats, messages, clientIds, failuresByTarget, repeatedFailures, contacts, failureBreakdown, perApp, dailyOut };
