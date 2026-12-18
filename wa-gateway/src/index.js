@@ -35,7 +35,8 @@ function main() {
   const sessionStore = createSessionStore({ ttlMinutes: config.sessionTtlMinutes });
   const limiter = createLimiter({
     perMinute: config.rateLimitPerMinute,
-    warmupDailyLimit: config.warmupDailyLimit
+    warmupDailyLimit: config.warmupDailyLimit,
+    dayUtcOffsetHours: config.dayUtcOffsetHours
   });
   const outbound = createOutboundQueue({ config, publishers, limiter, log, mediaStore });
   // router <-> holdQueue saling memanggil; dirakit dengan closure.

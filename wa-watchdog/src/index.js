@@ -395,10 +395,14 @@ async function cekKuotaHarian() {
   const limit = parseInt(readEnvValue(CFG.gatewayEnv, 'WARMUP_DAILY_LIMIT') || '', 10);
   if (!Number.isFinite(limit) || limit <= 0) return; // 0 = tanpa batas
 
+  // Awal hari menurut DAY_UTC_OFFSET_HOURS di .env gateway (bawaan 7 = WIB),
+  // sama dengan yang dipakai gateway saat menegakkan batas harian.
+  let off = parseInt(readEnvValue(CFG.gatewayEnv, 'DAY_UTC_OFFSET_HOURS') || '', 10);
+  if (!Number.isFinite(off) || off < -12 || off > 14) off = 7;
   const out = await sqliteQuery(
     CFG.gatewayDb,
     "SELECT COUNT(*) FROM message_log WHERE direction='outbound' AND status='sent' " +
-      "AND created_at >= datetime('now','start of day');"
+      `AND created_at >= datetime('now','${off} hours','start of day','${-off} hours');`
   );
   const terkirim = parseInt(out, 10);
   if (!Number.isFinite(terkirim)) return;
