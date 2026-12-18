@@ -21,7 +21,7 @@ const FAIL_HELP = {
   },
   'failed:warmup_daily_limit': {
     arti: 'Batas kirim harian gateway sudah tercapai.',
-    saran: 'Periksa apakah ada loop pengiriman; naikkan batas di Pengaturan bila pemakaian memang wajar.'
+    saran: 'Periksa apakah ada loop pengiriman; naikkan batas di Konfigurasi bila pemakaian memang wajar.'
   },
   'failed:rate_limited': {
     arti: 'Terlalu banyak pesan ke satu nomor dalam semenit; sudah dicoba ulang otomatis lalu menyerah.',
@@ -326,41 +326,85 @@ sudo systemctl reload mosquitto</pre>
   });
 }
 
-/* ---------- Pengaturan ---------- */
-function settings({ values, editable, flash, gatewayLabel }) {
-  const fields = Object.entries(editable).map(([key, def]) => `
-    <div style="margin-bottom:18px">
-      <label style="display:block;font-size:13px;margin-bottom:5px">${esc(def.label)}
-        <span class="faint mono" style="font-size:11px">${esc(key)}</span></label>
-      <input type="number" name="${esc(key)}" value="${esc(values[key] ?? '')}"
-             min="${def.min}" max="${def.max}" style="width:150px">
-      <div class="faint" style="font-size:12px;margin-top:5px;max-width:640px">${esc(def.help)}</div>
-    </div>`).join('');
+/* ---------- Konfigurasi ---------- */
+function config({ services, hardcoded, flash, gatewayLabel }) {
+  const tag = (cls, t) => `<span class="tag ${cls}">${esc(t)}</span>`;
+
+  const section = (svc) => {
+    if (!svc.available) {
+      return `<h2 id="${esc(svc.id)}">${esc(svc.title)}</h2>
+        <div class="note">${esc(svc.reason)}</div>`;
+    }
+    const editableCount = svc.rows.filter((r) => r.def.edit).length;
+    const rows = svc.rows.map((r) => {
+      const d = r.def;
+      let valueCell;
+      if (d.type === 'secret') {
+        valueCell = r.set
+          ? `<span class="faint">•••••• terisi (${r.secretLen} karakter)</span>`
+          : '<span class="faint">kosong</span>';
+      } else if (d.edit) {
+        const attrs = d.type === 'int'
+          ? `type="number" min="${d.min}" max="${d.max}"`
+          : 'type="number" min="0" max="1"';
+        valueCell = `<input ${attrs} name="${esc(d.key)}" value="${esc(r.effective)}" style="width:110px">`;
+      } else {
+        valueCell = r.effective !== ''
+          ? `<code style="word-break:break-all">${esc(r.effective)}</code>` : '<span class="faint">kosong</span>';
+      }
+      const status = d.type === 'secret' ? tag('dim', 'rahasia')
+        : d.edit ? tag('out', 'bisa diubah') : tag('dim', 'baca-saja');
+      const warn = r.missingRequired ? ` ${tag('bad', 'wajib, belum diisi')}` : '';
+      const sourceCls = r.source === 'bawaan kode' ? 'faint' : '';
+      return `<tr>
+        <td><b>${esc(d.label)}</b><br><span class="faint mono" style="font-size:11px">${esc(d.key)}</span></td>
+        <td>${valueCell}${r.changed ? '<br><span class="faint" style="font-size:11px">bawaan: ' + esc(d.def) + '</span>' : ''}</td>
+        <td class="${sourceCls}">${esc(r.source)}${warn}</td>
+        <td>${status}</td>
+        <td class="faint" style="font-size:12px;min-width:220px">${esc(d.edit ? d.help : (d.note || ''))}</td></tr>`;
+    }).join('');
+
+    const table = `<div class="wrapper"><table class="cfg">
+      <thead><tr><th>Pengaturan</th><th>Nilai</th><th>Sumber</th><th>Status</th><th>Keterangan</th></tr></thead>
+      <tbody>${rows}</tbody></table></div>`;
+
+    const body = editableCount && svc.id !== 'ui'
+      ? `<form method="post" action="/config">
+          <input type="hidden" name="service" value="${esc(svc.id)}">
+          ${table}
+          <div class="row" style="margin-top:10px">
+            <button class="btn" type="submit">Simpan pengaturan ${esc(svc.title)}</button>
+            <span class="faint">Berlaku setelah <b>${esc(svc.proc)}</b> dijalankan ulang.</span>
+          </div></form>`
+      : table;
+
+    return `<h2 id="${esc(svc.id)}">${esc(svc.title)}</h2>
+      <p class="sub" style="margin-top:-4px">${esc(svc.desc)} <span class="faint mono" style="font-size:11px">${esc(svc.path || '')}</span></p>
+      ${body}`;
+  };
+
+  const hard = hardcoded.map((h) => `<tr><td>${esc(h[0])}</td><td>${esc(h[1])}</td>
+      <td><code>${esc(h[2])}</code></td><td class="faint mono" style="font-size:11px">${esc(h[3])}</td></tr>`).join('');
 
   return layout({
-    title: 'Pengaturan', active: '/settings', gatewayLabel,
-    body: `<h1>Pengaturan</h1>
-    <p class="sub">Perilaku gateway. Semua perubahan berlaku setelah gateway dijalankan ulang.</p>
+    title: 'Konfigurasi', active: '/config', gatewayLabel,
+    body: `<h1>Konfigurasi</h1>
+    <p class="sub">Semua pengaturan yang dibaca gateway, wa-api, watchdog, dan panel ini: nilai efektif,
+    sumbernya, dan mana yang bisa diubah. Kata sandi dan token tidak pernah ditampilkan.</p>
     ${flash ? `<div class="flash ${flash.ok ? '' : 'bad'}">${esc(flash.msg)}</div>` : ''}
-
-    <div class="card">
-      <form method="post" action="/settings">
-        ${fields}
-        <button class="btn" type="submit">Simpan pengaturan</button>
-      </form>
-    </div>
-
-    <div class="note">Kredensial dan lokasi berkas — <code>MQTT_PASSWORD</code>,
-    <code>DB_PATH</code>, <code>AUTH_DIR</code> — <b>sengaja tidak bisa diubah dari panel</b>.
-    Salah nilai pada ketiganya membuat gateway gagal berjalan atau kehilangan session WhatsApp.
-    Ubah lewat SSH bila benar-benar perlu.</div>
-
-    <div class="note" style="border-left-color:var(--accent)">Setiap penyimpanan membuat cadangan
-    <code>.env.bak-*</code> di folder gateway. Kalau ada yang salah, salin kembali berkas itu
-    lalu jalankan ulang gateway.</div>`
+    <div class="note" style="border-left-color:var(--accent)"><b>Cara membaca:</b> nilai di bawah adalah isi berkas
+    <code>.env</code> (atau <b>bawaan kode</b> bila kosong). Proses yang belum dijalankan ulang sejak berkas diubah
+    masih memakai nilai lama. Setiap penyimpanan membuat cadangan <code>.env.bak-*</code> di folder yang sama.
+    Kredensial, lokasi berkas, alamat bind, dan port <b>sengaja baca-saja</b>: salah nilai bisa mematikan layanan
+    atau mengunci akses ke panel. Ubah lewat SSH bila benar-benar perlu.</div>
+    ${services.map(section).join('')}
+    <h2>Nilai yang masih tertanam di kode</h2>
+    <p class="sub" style="margin-top:-4px">Tidak bisa diubah tanpa mengubah kode.</p>
+    <div class="wrapper"><table>
+      <thead><tr><th>Proses</th><th>Hal</th><th>Nilai</th><th>Lokasi</th></tr></thead>
+      <tbody>${hard}</tbody></table></div>`
   });
 }
-
 
 /* ---------- Integrasi (klien API) ---------- */
 function integrations({ clients, flash, newToken, apiBase, botNumber, gatewayLabel }) {
@@ -606,16 +650,10 @@ function control({ procs, dailyLimit, allowed, flash, gatewayLabel }) {
 
     <h2>Batas kirim harian</h2>
     <div class="card">
-      <p class="dim" style="margin-top:0">Batas ini menahan pengiriman berlebihan yang bisa memicu
-      pemblokiran nomor oleh WhatsApp. Naikkan bertahap setelah pola pemakaian terlihat aman.</p>
-      <form method="post" action="/control/limit" class="row">
-        <input type="number" name="limit" min="0" max="100000" value="${esc(limit)}" style="width:130px">
-        <button class="btn" type="submit">Simpan batas</button>
-        <span class="faint">0 berarti tanpa batas</span>
-      </form>
-      <p class="faint" style="margin-bottom:0">Perubahan berlaku setelah gateway dijalankan ulang.</p>
+      <p class="dim" style="margin:0">Batas saat ini: <b>${esc(limit === '' ? 'bawaan kode (50)' : (limit === '0' ? 'tanpa batas' : limit))}</b> pesan per hari.
+      Pengaturan ini hanya diubah di <a href="/config#gateway">Konfigurasi</a> supaya tidak ada dua tempat yang bisa berbeda.</p>
     </div>`
   });
 }
 
-module.exports = { overview, messages, contacts, pairing, apps, integrations, settings, control };
+module.exports = { overview, messages, contacts, pairing, apps, integrations, config, control };

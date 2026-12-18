@@ -23,6 +23,8 @@ const state = require('./state');
 const db = require('./db');
 const ops = require('./ops');
 const pages = require('./pages');
+const registry = require('./registry');
+const confmodel = require('./confmodel');
 const { loginPage } = require('./view');
 
 const log = pino({
@@ -55,7 +57,10 @@ const CFG = {
   // Integrasi API
   clientsFile: (process.env.CLIENTS_FILE || '').trim(),
   apiBase: (process.env.API_BASE_URL || 'http://100.73.93.74:8093').trim(),
-  botNumber: (process.env.BOT_NUMBER || '-').trim()
+  botNumber: (process.env.BOT_NUMBER || '-').trim(),
+  // Berkas .env proses lain (opsional) untuk halaman Konfigurasi
+  waApiEnv: (process.env.WA_API_ENV || '').trim(),
+  watchdogEnv: (process.env.WATCHDOG_ENV || '').trim()
 };
 
 // Zona waktu "hari ini": satu sumber kebenaran = .env gateway (kecuali ditimpa di .env panel).
@@ -153,7 +158,7 @@ const parseForm = (s) => Object.fromEntries(new URLSearchParams(s));
 const arr = (x) => (Array.isArray(x) ? x : []);
 
 // ---------- Server ----------
-const gatewayLabel = 'X200MA';
+const gatewayLabel = (process.env.GATEWAY_LABEL || 'X200MA').trim();
 let flash = null;      // pesan hasil tindakan, ditampilkan sekali
 let lastToken = null;     // token acak dari halaman Aplikasi; ditampilkan sekali
 let lastApiToken = null;  // token klien API; ditampilkan sekali, hanya hash yang disimpan
@@ -209,7 +214,7 @@ const server = http.createServer(async (req, res) => {
       const procs = await ops.pm2List();
       return html(pages.overview({
         current, pulse, stats: db.stats(), procs,
-        dailyLimit: ops.readEnvValue(CFG.gatewayEnv, 'WARMUP_DAILY_LIMIT'),
+        dailyLimit: ops.readEnvValue(CFG.gatewayEnv, 'WARMUP_DAILY_LIMIT') || registry.editableFor('gateway').WARMUP_DAILY_LIMIT.def,
         perApp: db.perApp(), daily: db.dailyOut(), repeated: arr(db.repeatedFailures()), gatewayLabel
       }));
     }
@@ -411,32 +416,46 @@ const server = http.createServer(async (req, res) => {
       return redirect('/integrations');
     }
 
-    if (p === '/settings' && req.method === 'GET') {
+    if (p === '/settings') return redirect('/config'); // halaman lama digantikan Konfigurasi
+
+    const envPaths = { gateway: CFG.gatewayEnv, api: CFG.waApiEnv, watchdog: CFG.watchdogEnv };
+
+    if (p === '/config' && req.method === 'GET') {
       const f = flash; flash = null;
-      return html(pages.settings({
-        values: ops.readEnvAll(CFG.gatewayEnv), editable: ops.EDITABLE, flash: f, gatewayLabel
+      return html(pages.config({
+        services: confmodel.build(envPaths, process.env),
+        hardcoded: registry.HARDCODED, flash: f, gatewayLabel
       }));
     }
 
-    if (p === '/settings' && req.method === 'POST') {
+    if (p === '/config' && req.method === 'POST') {
       const form = parseForm(await readBody(req));
-      const sekarang = ops.readEnvAll(CFG.gatewayEnv);
+      const svc = registry.SERVICES.find((x) => x.id === form.service);
+      const envPath = svc && envPaths[svc.id];
+      if (!svc || !envPath) {
+        flash = { ok: false, msg: 'Proses tidak dikenal atau berkas .env-nya belum diatur' };
+        return redirect('/config');
+      }
+      const allowed = registry.editableFor(svc.id);
+      const model = confmodel.build(envPaths, process.env).find((x) => x.id === svc.id);
+      const efektif = Object.fromEntries(model.rows.map((r) => [r.def.key, r.effective]));
       const ubah = {};
       let galat = null;
 
-      for (const key of Object.keys(ops.EDITABLE)) {
+      for (const key of Object.keys(allowed)) {
         if (!(key in form)) continue;
-        const v = ops.validateValue(key, form[key]);
+        const v = ops.validateValue(key, form[key], allowed);
         if (!v.ok) { galat = v.msg; break; }
-        if (v.value !== String(sekarang[key] ?? '')) ubah[key] = v.value;
+        if (v.value !== String(efektif[key] ?? '')) ubah[key] = v.value;
       }
 
-      // Pemeriksaan antar-nilai: jeda minimum tidak boleh melebihi maksimum,
-      // karena itu menghasilkan rentang acak negatif.
+      // Pemeriksaan antar-nilai pada hasil akhirnya
       if (!galat) {
-        const min = parseInt(ubah.SEND_DELAY_MIN_MS ?? sekarang.SEND_DELAY_MIN_MS ?? '0', 10);
-        const max = parseInt(ubah.SEND_DELAY_MAX_MS ?? sekarang.SEND_DELAY_MAX_MS ?? '0', 10);
-        if (min > max) galat = 'Jeda minimum tidak boleh lebih besar daripada jeda maksimum';
+        const akhir = (k) => parseInt(ubah[k] ?? efektif[k] ?? '0', 10);
+        if (svc.id === 'gateway') {
+          if (akhir('SEND_DELAY_MIN_MS') > akhir('SEND_DELAY_MAX_MS')) galat = 'Jeda minimum tidak boleh lebih besar daripada jeda maksimum';
+          else if (akhir('HOLD_NOTICE_MINUTES') > akhir('HOLD_MAX_MINUTES')) galat = 'Pemberitahuan tertahan tidak boleh lebih lama daripada batas maksimal tertahan';
+        }
       }
 
       if (galat) {
@@ -444,19 +463,19 @@ const server = http.createServer(async (req, res) => {
       } else if (!Object.keys(ubah).length) {
         flash = { ok: true, msg: 'Tidak ada perubahan' };
       } else {
-        const r = ops.writeEnvValues(CFG.gatewayEnv, ubah);
-        if (r.ok) r.msg += ' — jalankan ulang gateway agar berlaku.';
-        log.warn({ keys: Object.keys(ubah), ok: r.ok }, 'Ubah pengaturan dari panel');
+        const r = ops.writeEnvValues(envPath, ubah, allowed);
+        if (r.ok) r.msg += ` di ${svc.title} — jalankan ulang ${svc.proc} agar berlaku.`;
+        log.warn({ service: svc.id, keys: Object.keys(ubah), ok: r.ok }, 'Ubah konfigurasi dari panel');
         flash = r;
       }
-      return redirect('/settings');
+      return redirect(`/config#${svc.id}`);
     }
 
     if (p === '/control' && req.method === 'GET') {
       const procs = await ops.pm2List();
       const f = flash; flash = null;
       return html(pages.control({
-        procs, dailyLimit: ops.readEnvValue(CFG.gatewayEnv, 'WARMUP_DAILY_LIMIT'),
+        procs, dailyLimit: ops.readEnvValue(CFG.gatewayEnv, 'WARMUP_DAILY_LIMIT') || registry.editableFor('gateway').WARMUP_DAILY_LIMIT.def,
         allowed: CFG.pm2Apps, flash: f, gatewayLabel
       }));
     }
@@ -465,15 +484,6 @@ const server = http.createServer(async (req, res) => {
       const form = parseForm(await readBody(req));
       const r = await ops.pm2Restart(String(form.name || ''), CFG.pm2Apps);
       log.warn({ name: form.name, ok: r.ok }, 'Jalankan ulang dari panel');
-      flash = r;
-      return redirect('/control');
-    }
-
-    if (p === '/control/limit' && req.method === 'POST') {
-      const form = parseForm(await readBody(req));
-      const r = ops.writeDailyLimit(CFG.gatewayEnv, form.limit);
-      if (r.ok) r.msg += ' — jalankan ulang gateway agar berlaku.';
-      log.warn({ limit: form.limit, ok: r.ok }, 'Ubah batas harian dari panel');
       flash = r;
       return redirect('/control');
     }

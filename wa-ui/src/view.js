@@ -127,6 +127,10 @@ pre{font-family:var(--mono);font-size:12px;background:var(--bg);border:1px solid
   .rail .foot{display:none}
   main{padding:16px 14px 50px}
   .card .v{font-size:21px}
+  /* Tabel konfigurasi: tiap baris menjadi satu kartu di layar sempit */
+  table.cfg thead{display:none}
+  table.cfg tr{display:block;padding:10px 12px;border-bottom:1px solid var(--line)}
+  table.cfg td{display:block;padding:3px 0;border:0;min-width:0!important}
 }
 @media (prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
 `;
@@ -179,7 +183,7 @@ function layout({ title, active, body, gatewayLabel }) {
     ['/pairing', 'Pemindaian QR'],
     ['/apps', 'Aplikasi'],
     ['/integrations', 'Integrasi'],
-    ['/settings', 'Pengaturan'],
+    ['/config', 'Konfigurasi'],
     ['/control', 'Kontrol']
   ];
   return `<!doctype html><html lang="id"><head><meta charset="utf-8">

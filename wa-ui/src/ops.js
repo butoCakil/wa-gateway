@@ -76,58 +76,16 @@ function readEnvAll(envPath) {
 
 // ---------- Daftar pengaturan yang boleh diubah dari panel ----------
 /**
- * Kunci di luar daftar ini TIDAK bisa disunting lewat panel — termasuk kredensial
- * dan lokasi berkas. Batas min/max dipilih agar nilai yang jelas merusak ditolak
- * sebelum sempat tersimpan.
+ * Definisi ada di registry.js (satu sumber untuk halaman Konfigurasi).
+ * Kunci di luar daftar edit TIDAK bisa disunting lewat panel — termasuk
+ * kredensial dan lokasi berkas. Batas min/max dipilih agar nilai yang jelas
+ * merusak ditolak sebelum sempat tersimpan.
  */
-const EDITABLE = {
-  WARMUP_DAILY_LIMIT: {
-    label: 'Batas kirim harian',
-    type: 'int', min: 0, max: 100000,
-    help: 'Total pesan terkirim per hari untuk semua aplikasi. 0 = tanpa batas. ' +
-          'Ini pengaman terhadap bug (mis. loop pengiriman), bukan aturan anti-blokir. ' +
-          'Setel jauh di atas pemakaian wajar; jangan disetel 0.'
-  },
-  RATE_LIMIT_PER_MINUTE: {
-    label: 'Batas pesan per nomor / menit',
-    type: 'int', min: 1, max: 60,
-    help: 'Maksimal pesan ke SATU nomor dalam 60 detik. Menahan balasan beruntun ' +
-          'yang terlihat seperti bot. Naikkan hanya kalau ada alasan jelas.'
-  },
-  SEND_DELAY_MIN_MS: {
-    label: 'Jeda antar pesan — minimum (ms)',
-    type: 'int', min: 0, max: 60000,
-    help: 'Jeda acak sebelum tiap pengiriman, meniru pola waktu manusia.'
-  },
-  SEND_DELAY_MAX_MS: {
-    label: 'Jeda antar pesan — maksimum (ms)',
-    type: 'int', min: 0, max: 60000,
-    help: 'Harus lebih besar atau sama dengan nilai minimum.'
-  },
-  SESSION_TTL_MINUTES: {
-    label: 'Masa aktif sesi aplikasi (menit)',
-    type: 'int', min: 0, max: 1440,
-    help: '0 = sesi menetap, tidak pernah kedaluwarsa (bawaan). Angka lain = berapa menit ' +
-          'sebuah nomor tetap terhubung ke aplikasi yang sama sebelum ditanya ulang. ' +
-          'Pengguna bisa berpindah kapan saja dengan /app.'
-  },
-  MENU_TTL_MINUTES: {
-    label: 'Masa berlaku menu pilihan (menit)',
-    type: 'int', min: 1, max: 120,
-    help: 'Batas waktu menjawab menu pilihan aplikasi sebelum dibatalkan otomatis.'
-  },
-  ROUTE_QUERY_TIMEOUT_MS: {
-    label: 'Batas tunggu jawaban aplikasi (ms)',
-    type: 'int', min: 500, max: 15000,
-    help: 'Berapa lama gateway menunggu aplikasi menjawab "nomor ini milik kami?". ' +
-          'Terlalu pendek membuat menu muncul tanpa perlu; terlalu panjang membuat ' +
-          'pengguna menunggu.'
-  }
-};
+const registry = require('./registry');
+const EDITABLE = registry.editableFor('gateway');
 
-function validateValue(key, raw) {
-  const def = EDITABLE[key];
-  if (!def) return { ok: false, msg: `Pengaturan ${key} tidak bisa diubah dari panel` };
+/** Validasi satu nilai terhadap definisinya (int / bool). */
+function validateDef(def, raw) {
   const s = String(raw == null ? '' : raw).trim();
   if (def.type === 'int') {
     if (!/^-?\d+$/.test(s)) return { ok: false, msg: `${def.label}: harus berupa angka` };
@@ -137,14 +95,17 @@ function validateValue(key, raw) {
     }
     return { ok: true, value: String(n) };
   }
-  return { ok: true, value: s };
+  if (def.type === 'bool') {
+    if (s !== '0' && s !== '1') return { ok: false, msg: `${def.label}: harus 0 atau 1` };
+    return { ok: true, value: s };
+  }
+  return { ok: false, msg: `${def.label}: jenis nilai tidak bisa diubah dari panel` };
 }
 
-/** Simpan batas kirim harian (dipakai form di halaman Kontrol). */
-function writeDailyLimit(envPath, raw) {
-  const v = validateValue('WARMUP_DAILY_LIMIT', raw);
-  if (!v.ok) return v;
-  return writeEnvValues(envPath, { WARMUP_DAILY_LIMIT: v.value });
+function validateValue(key, raw, allowed = EDITABLE) {
+  const def = allowed[key];
+  if (!def) return { ok: false, msg: `Pengaturan ${key} tidak bisa diubah dari panel` };
+  return validateDef(def, raw);
 }
 
 // ---------- Penulisan .env yang aman ----------
@@ -152,11 +113,11 @@ function writeDailyLimit(envPath, raw) {
  * Menulis beberapa kunci sekaligus. Baris yang sudah ada diganti di tempatnya
  * (komentar dan urutan berkas terjaga); kunci baru ditambahkan di akhir.
  */
-function writeEnvValues(envPath, pairs) {
+function writeEnvValues(envPath, pairs, allowed = EDITABLE) {
   const keys = Object.keys(pairs);
   if (!keys.length) return { ok: false, msg: 'Tidak ada yang diubah' };
 
-  for (const k of keys) if (!EDITABLE[k]) return { ok: false, msg: `Kunci ${k} tidak diizinkan` };
+  for (const k of keys) if (!allowed[k]) return { ok: false, msg: `Kunci ${k} tidak diizinkan` };
 
   try {
     const raw = fs.readFileSync(envPath, 'utf8');
@@ -179,7 +140,11 @@ function writeEnvValues(envPath, pairs) {
       }
       return l;
     });
+    // Buang baris kosong di ujung supaya kunci baru tidak terpisah oleh baris kosong,
+    // dan pastikan berkas diakhiri baris baru (agar `echo >> .env` tidak menyambung).
+    while (out.length && out[out.length - 1].trim() === '') out.pop();
     for (const k of sisa) out.push(`${k}=${pairs[k]}`);
+    out.push('');
 
     // Tulis atomik: berkas sementara lalu rename, supaya .env tidak pernah
     // dalam keadaan setengah tertulis kalau proses terhenti di tengah.
@@ -246,7 +211,9 @@ function writeApps(envPath, apps) {
       if (sisa.has(k)) { sisa.delete(k); return `${k}=${nilai[k]}`; }
       return l;
     });
+    while (out.length && out[out.length - 1].trim() === '') out.pop();
     for (const k of sisa) out.push(`${k}=${nilai[k]}`);
+    out.push('');
 
     const tmp = path.join(path.dirname(envPath), `.env.tmp-${process.pid}`);
     fs.writeFileSync(tmp, out.join('\n'), { mode: 0o600 });
@@ -326,6 +293,6 @@ module.exports = {
   normalisasiNomor: apistore.normalisasiNomor,
   pm2List, pm2Restart,
   readEnvValue, readEnvAll,
-  EDITABLE, validateValue, writeEnvValues, writeDailyLimit,
+  EDITABLE, validateDef, validateValue, writeEnvValues,
   readApps, writeApps, APP_NAME_RE, generateToken
 };
