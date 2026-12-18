@@ -81,8 +81,10 @@ function healthCards(sys) {
 /* ---------- Grafik lalu lintas (Ringkasan) ---------- */
 const nf = (n) => Number(n).toLocaleString('id-ID', { maximumFractionDigits: 1 });
 
-function trafficChart(ser) {
-  const W = 720, H = 240, L = 46, R = 16, T = 14, B = 30;
+function trafficChart(ser, small = false) {
+  // small = versi layar HP: kanvas lebih sempit supaya huruf sumbu tetap terbaca setelah diperkecil.
+  const W = small ? 360 : 720, H = small ? 250 : 240, L = small ? 36 : 46, R = small ? 10 : 16, T = 14, B = small ? 28 : 30;
+  const FS = small ? 11 : 13;
   const pts = ser.points, n = pts.length;
   const peak = Math.max(1, ...pts.map((x) => Math.max(x.masuk, x.keluar)), ser.avg.masuk, ser.avg.keluar);
   const step = Math.pow(10, Math.floor(Math.log10(peak)));
@@ -94,11 +96,11 @@ function trafficChart(ser) {
   const grid = [0, 0.25, 0.5, 0.75, 1].map((f) => {
     const v = top * f;
     return `<line x1="${L}" x2="${W - R}" y1="${y(v).toFixed(1)}" y2="${y(v).toFixed(1)}" stroke="var(--line)" stroke-width="1"/>
-      <text x="${L - 6}" y="${(y(v) + 3).toFixed(1)}" text-anchor="end" fill="var(--ink-faint)" font-size="13" font-family="var(--mono)">${nf(v)}</text>`;
+      <text x="${L - 6}" y="${(y(v) + 3).toFixed(1)}" text-anchor="end" fill="var(--ink-faint)" font-size="${FS}" font-family="var(--mono)">${nf(v)}</text>`;
   }).join('');
-  const every = n > 14 ? 3 : 1;
+  const every = n > 14 ? (small ? 4 : 3) : (small ? 2 : 1);
   const xl = pts.map((d, i) => (i % every === 0 || i === n - 1)
-    ? `<text x="${x(i).toFixed(1)}" y="${H - 9}" text-anchor="middle" fill="var(--ink-faint)" font-size="13" font-family="var(--mono)">${esc(d.label)}</text>` : '').join('');
+    ? `<text x="${x(i).toFixed(1)}" y="${H - 9}" text-anchor="middle" fill="var(--ink-faint)" font-size="${FS}" font-family="var(--mono)">${esc(d.label)}</text>` : '').join('');
   const dots = (k, c) => pts.map((d, i) => `<circle cx="${x(i).toFixed(1)}" cy="${y(d[k]).toFixed(1)}" r="3" fill="${c}">
       <title>${esc(d.full)} — masuk ${d.masuk}, keluar ${d.keluar}, gagal ${d.gagal}</title></circle>`).join('');
   const avgLine = (k, c) => `<line x1="${L}" x2="${W - R}" y1="${y(ser.avg[k]).toFixed(1)}" y2="${y(ser.avg[k]).toFixed(1)}"
@@ -134,16 +136,24 @@ function trafficSection({ ser, usage, apps, sel }) {
   const list = (apps || []).map((a) => ({ ...a, ...(byKey.get(a.key) || { masuk: 0, keluar: 0, gagal: 0 }) }));
   const sumFwd = list.reduce((n, u) => n + u.masuk, 0);
   const totalAll = { masuk: usage.inboundTotal, keluar: list.reduce((n, u) => n + u.keluar, 0), gagal: list.reduce((n, u) => n + u.gagal, 0) };
-  const grand = Math.max(1, totalAll.masuk + totalAll.keluar);
-  const rows = list.map((u) => {
-    const t = u.masuk + u.keluar;
-    return `<tr><td><a href="${esc(href({ app: u.key }))}">${esc(u.label)}</a>
+  const selisih = Math.max(0, usage.inboundTotal - sumFwd);
+  // Porsi = bagian dari seluruh lalu lintas (masuk + keluar), termasuk baris selisih,
+  // dibulatkan dengan metode sisa terbesar supaya jumlahnya tepat 100%.
+  const shares = list.map((u) => u.masuk + u.keluar).concat([selisih]);
+  const grand = shares.reduce((a, b) => a + b, 0);
+  const pct = (() => {
+    if (grand === 0) return shares.map(() => 0);
+    const raw = shares.map((v) => (v * 100) / grand);
+    const out = raw.map(Math.floor);
+    let left = 100 - out.reduce((a, b) => a + b, 0);
+    raw.map((r, i) => [r - Math.floor(r), i]).sort((a, b) => b[0] - a[0]).forEach(([, i]) => { if (left-- > 0) out[i]++; });
+    return out;
+  })();
+  const rows = list.map((u, i) => `<tr><td><a href="${esc(href({ app: u.key }))}">${esc(u.label)}</a>
         ${u.label !== u.key && u.key !== 'gateway' ? `<br><span class="faint">${esc(u.key)}</span>` : ''}${u.registered ? '' : ' <span class="faint">(tidak terdaftar)</span>'}</td>
       <td data-l="Masuk">${u.masuk}</td><td data-l="Keluar">${u.keluar}</td>
       <td data-l="Gagal">${u.gagal ? `<span class="tag bad">${u.gagal}</span>` : 0}</td>
-      <td data-l="Porsi">${Math.round((t / grand) * 100)}%</td></tr>`;
-  }).join('');
-  const selisih = Math.max(0, usage.inboundTotal - sumFwd);
+      <td data-l="Porsi">${pct[i]}%</td></tr>`).join('');
   const noteFwd = usage.inboundTotal > 0 && sumFwd === 0
     ? `<div class="note" style="margin-top:8px">Tujuan pesan masuk baru dicatat sejak gateway versi terbaru dipasang,
         jadi kolom Masuk per aplikasi masih kosong untuk data lama.</div>` : '';
@@ -170,7 +180,7 @@ function trafficSection({ ser, usage, apps, sel }) {
     <div class="card" style="margin-top:12px">
       <div class="faint" style="font-size:12px;margin-bottom:6px">${esc(selLabel)} · jam/hari mengikuti waktu setempat
         · sumbu bawah: ${ser.unit === 'jam' ? 'jam' : 'tanggal'}</div>
-      ${trafficChart(ser)}
+      <div class="chart-d">${trafficChart(ser)}</div><div class="chart-m">${trafficChart(ser, true)}</div>
       <div style="display:flex;gap:16px;flex-wrap:wrap;font-size:12px;margin-top:6px;color:var(--ink-dim)">
         <span><b style="color:var(--accent)">━</b> masuk</span>
         <span><b style="color:var(--ok)">━</b> keluar (terkirim)</span>
@@ -181,10 +191,11 @@ function trafficSection({ ser, usage, apps, sel }) {
     <div class="wrapper">${rows
       ? `<table class="cfg"><thead><tr><th>Aplikasi</th><th>Masuk</th><th>Keluar</th><th>Gagal</th><th>Porsi</th></tr></thead>
          <tbody>${rows}${selisih ? `<tr><td><span class="faint">Masuk, tujuan tak tercatat</span></td><td data-l="Masuk">${selisih}</td>
-         <td data-l="Keluar">0</td><td data-l="Gagal">0</td><td data-l="Porsi">—</td></tr>` : ''}
+         <td data-l="Keluar">0</td><td data-l="Gagal">0</td><td data-l="Porsi">${pct[pct.length - 1]}%</td></tr>` : ''}
          <tr><td><b>Semua aplikasi</b></td><td data-l="Masuk"><b>${totalAll.masuk}</b></td>
          <td data-l="Keluar"><b>${totalAll.keluar}</b></td><td data-l="Gagal"><b>${totalAll.gagal}</b></td><td data-l="Porsi">100%</td></tr></tbody></table>`
-      : '<div class="empty">Belum ada aplikasi terdaftar.</div>'}</div>${noteFwd}`;
+      : '<div class="empty">Belum ada aplikasi terdaftar.</div>'}</div>
+    <div class="faint" style="font-size:12px;margin-top:6px">Porsi = bagian dari seluruh pesan masuk dan keluar pada periode ini; jumlahnya 100%.</div>${noteFwd}`;
 }
 
 /* ---------- Ringkasan ---------- */

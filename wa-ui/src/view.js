@@ -117,17 +117,32 @@ code{font-family:var(--mono);background:var(--raised);padding:1px 5px;border-rad
 pre{font-family:var(--mono);font-size:12px;background:var(--bg);border:1px solid var(--line);
  border-radius:4px;padding:12px;overflow:auto;color:var(--ink-dim)}
 
+.mnav{display:none}
+.chart-m{display:none}
 @media (max-width:760px){
   .shell{flex-direction:column}
-  .rail{width:auto;flex:none;padding:12px 0 0;border-right:0;border-bottom:1px solid var(--line)}
-  .brand{padding:0 16px 12px}
-  .rail nav{flex-direction:row;overflow-x:auto;padding:0 10px 10px;gap:4px}
-  .rail nav a{white-space:nowrap;padding:7px 12px}
-  .rail nav a.on{box-shadow:inset 0 -2px 0 var(--accent)}
+  .rail nav,.rail .brand{display:none}
+  .rail{padding:0;position:sticky;top:0;z-index:5;background:var(--bg)}
+  .mnav{display:block}
+  .chart-d{display:none}
+  .chart-m{display:block}
+  .mnav summary{list-style:none;display:flex;align-items:center;gap:10px;padding:12px 16px;cursor:pointer;
+    background:var(--surface);border-bottom:1px solid var(--line)}
+  .mnav summary::-webkit-details-marker{display:none}
+  .mnav summary b{font-size:13px;letter-spacing:.06em;text-transform:uppercase}
+  .mnav summary .cur{margin-left:auto;color:var(--ink);font-size:14px}
+  .mnav summary .ico{font-size:18px;line-height:1;color:var(--accent)}
+  .mnav .items{display:grid;grid-template-columns:1fr 1fr;gap:6px;padding:10px;background:var(--surface);
+    border-bottom:1px solid var(--line)}
+  .mnav .items a{padding:12px 12px;border-radius:6px;background:var(--raised);color:var(--ink-dim);font-size:14px}
+  .mnav .items a.on{color:var(--ink);box-shadow:inset 0 0 0 1px var(--accent)}
+  .mnav .items a.out{grid-column:1/-1;text-align:center;color:var(--ink-faint)}
+  .rail{width:auto;flex:none;border-right:0}
   .rail .foot{display:none}
   main{padding:16px 14px 50px}
   .card .v{font-size:21px}
   /* Tabel konfigurasi: tiap baris menjadi satu kartu di layar sempit */
+  table.cfg,table.cfg tbody{display:block;width:100%}
   table.cfg thead{display:none}
   table.cfg tr{display:block;padding:10px 12px;border-bottom:1px solid var(--line)}
   table.cfg td{display:block;padding:3px 0;border:0;min-width:0!important;word-break:break-word}
@@ -176,6 +191,30 @@ function pulseStrip(pulse, current) {
   </section>`;
 }
 
+/**
+ * Di layar sempit semua tabel menjadi kartu (satu baris = satu kartu). Label tiap sel
+ * diambil dari judul kolom (<th>) bila sel belum punya data-l, jadi halaman tidak perlu
+ * memberi label satu per satu.
+ */
+function cardTables(html) {
+  return html.replace(/<table([^>]*)>([\s\S]*?)<\/table>/g, (all, attrs, inner) => {
+    const head = /<thead>([\s\S]*?)<\/thead>/.exec(inner);
+    if (!head) return all;
+    const labels = [...head[1].matchAll(/<th[^>]*>([\s\S]*?)<\/th>/g)]
+      .map((m) => m[1].replace(/<[^>]*>/g, '').trim());
+    const rest = inner.slice(head.index + head[0].length).replace(/<tr[\s>][\s\S]*?<\/tr>/g, (row) => {
+      let i = 0;
+      return row.replace(/<td([^>]*)>/g, (m, a) => {
+        const idx = i++;
+        if (idx === 0 || /data-l=/.test(a) || /colspan=/.test(a) || !labels[idx]) return m;
+        return `<td${a} data-l="${esc(labels[idx])}">`;
+      });
+    });
+    const cls = /class="/.test(attrs) ? (/\bcfg\b/.test(attrs) ? attrs : attrs.replace('class="', 'class="cfg ')) : `${attrs} class="cfg"`;
+    return `<table${cls}>${inner.slice(0, head.index + head[0].length)}${rest}</table>`;
+  });
+}
+
 function layout({ title, active, body, gatewayLabel }) {
   const nav = [
     ['/', 'Ringkasan'],
@@ -195,9 +234,13 @@ function layout({ title, active, body, gatewayLabel }) {
   <aside class="rail">
     <div class="brand"><b>WA Gateway</b><span>${esc(gatewayLabel || 'X200MA')}</span></div>
     <nav>${nav.map(([h, l]) => `<a href="${h}" ${h === active ? 'class="on"' : ''}>${esc(l)}</a>`).join('')}</nav>
+    <details class="mnav"><summary><span class="ico">☰</span><b>${esc(gatewayLabel || 'WA Gateway')}</b>
+      <span class="cur">${esc((nav.find(([h]) => h === active) || [0, title])[1])}</span></summary>
+      <div class="items">${nav.map(([h, l]) => `<a href="${h}" ${h === active ? 'class="on"' : ''}>${esc(l)}</a>`).join('')}
+      <a class="out" href="/logout">Keluar</a></div></details>
     <div class="foot">Panel internal<br>Akses lewat Tailscale<br><a href="/logout">Keluar</a></div>
   </aside>
-  <main><!--PENDING-->${body}</main>
+  <main><!--PENDING-->${cardTables(body)}</main>
 </div>
 <script>
 // Nilai rahasia (mis. token di URL webhook) disamarkan; klik untuk menampilkan/menyembunyikan.
