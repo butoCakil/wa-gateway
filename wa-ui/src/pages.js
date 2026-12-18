@@ -10,8 +10,44 @@ const fmtDur = (ms) => {
   return `${m}m`;
 };
 
+/**
+ * Arti dan saran penanganan per kode kegagalan gateway. Hanya berisi hal yang
+ * pasti dari kode gateway/wa-api; bila kodenya tidak dikenal, tampil apa adanya.
+ */
+const FAIL_HELP = {
+  'failed:no_inbound_history': {
+    arti: 'Tujuan belum pernah mengirim pesan ke nomor gateway ini.',
+    saran: 'Minta pemilik nomor mengirim satu pesan apa pun ke nomor gateway. Bila tujuan ini nomor lama atau nomor uji, cari sistem pengirim (kolom Klien) lalu ubah tujuannya.'
+  },
+  'failed:warmup_daily_limit': {
+    arti: 'Batas kirim harian gateway sudah tercapai.',
+    saran: 'Periksa apakah ada loop pengiriman; naikkan batas di Pengaturan bila pemakaian memang wajar.'
+  },
+  'failed:rate_limited': {
+    arti: 'Terlalu banyak pesan ke satu nomor dalam semenit; sudah dicoba ulang otomatis lalu menyerah.',
+    saran: 'Periksa apakah sistem pengirim mengirim beruntun ke nomor yang sama.'
+  },
+  'failed:send_error': {
+    arti: 'WhatsApp menolak atau koneksi terputus saat mengirim.',
+    saran: 'Lihat pesan error di baris ini. Cek status koneksi di Ringkasan; pesan ini tidak dicoba ulang otomatis (kecuali pesan tertahan).'
+  },
+  'failed:media_missing': {
+    arti: 'Berkas media tidak ditemukan saat akan dikirim.',
+    saran: 'Pastikan MEDIA_DIR wa-api dan wa-gateway sama, dan berkas belum terhapus (disimpan 7 hari).'
+  },
+  'failed:invalid_destination': {
+    arti: 'Nomor tujuan tidak valid.',
+    saran: 'Periksa format nomor tujuan di sistem pengirim.'
+  }
+};
+const failHelp = (st) => FAIL_HELP[st] || null;
+const fmtTarget = (r) => {
+  const nama = r.push_name ? ` <span class="faint">(${esc(r.push_name)})</span>` : '';
+  return `${esc(r.phone_number)}${nama}`;
+};
+
 /* ---------- Ringkasan ---------- */
-function overview({ current, pulse, stats, procs, dailyLimit, perApp, daily, gatewayLabel }) {
+function overview({ current, pulse, stats, procs, dailyLimit, perApp, daily, repeated, gatewayLabel }) {
   const limit = dailyLimit === null ? null : parseInt(dailyLimit, 10);
   const unlimited = limit === 0 || limit === null;
   const pct = unlimited ? 0 : Math.min(100, Math.round((stats.sentToday / limit) * 100));
@@ -43,6 +79,11 @@ function overview({ current, pulse, stats, procs, dailyLimit, perApp, daily, gat
     body: `<h1>Ringkasan</h1><p class="sub">Kondisi gateway dan lalu lintas pesan hari ini.</p>
     ${needQr ? `<div class="note"><b>Gateway butuh pemindaian QR.</b> Pesan tidak bisa dikirim atau
       diterima sampai pemindaian selesai. <a href="/pairing">Buka halaman pemindaian</a>.</div>` : ''}
+    ${(repeated || []).length ? `<div class="note" style="border-left-color:var(--warn)">
+      <b>Pengiriman gagal berulang (24 jam terakhir):</b>
+      <ul style="margin:6px 0 0 18px;padding:0">${repeated.map((r) => `<li>${fmtTarget(r)} —
+        ${esc(String(r.status).replace('failed:', ''))} ${r.c}×${r.client_id ? `, klien <b>${esc(r.client_id)}</b>` : ''}</li>`).join('')}</ul>
+      <a href="/messages?f=fail">Lihat rinciannya dan saran penanganan</a>.</div>` : ''}
     ${pulseStrip(pulse, current)}
 
     <div class="grid">
@@ -78,34 +119,70 @@ function overview({ current, pulse, stats, procs, dailyLimit, perApp, daily, gat
 }
 
 /* ---------- Lalu lintas pesan ---------- */
-function messages({ rows, filter, fails, gatewayLabel }) {
-  const f = (k, l) => `<a href="/messages?f=${k}" class="${filter === k ? 'on' : ''}">${esc(l)}</a>`;
+function messages({ rows, filter, client, q, clients, byTarget, fails, gatewayLabel }) {
+  const qs = (o) => {
+    const p = new URLSearchParams();
+    const v = { f: filter, client, q, ...o };
+    for (const [k, x] of Object.entries(v)) if (x && !(k === 'f' && x === 'all')) p.set(k, x);
+    const t = p.toString();
+    return '/messages' + (t ? '?' + t : '');
+  };
+  const f = (k, l) => `<a href="${esc(qs({ f: k }))}" class="${filter === k ? 'on' : ''}">${esc(l)}</a>`;
+
   const body = rows.length
     ? `<div class="wrapper"><table>
-        <thead><tr><th>Waktu</th><th>Arah</th><th>Kontak</th><th>Aplikasi</th><th>Status</th></tr></thead>
+        <thead><tr><th>Waktu</th><th>Arah</th><th>Kontak</th><th>Aplikasi</th><th>Klien</th><th>Status</th></tr></thead>
         <tbody>${rows.map((r) => {
           const bad = String(r.status || '').startsWith('failed');
+          const h = bad ? failHelp(r.status) : null;
+          const kontak = `${esc(r.phone_number)}${r.push_name || r.real_phone
+            ? `<br><span class="faint">${esc([r.push_name, r.real_phone].filter(Boolean).join(' · '))}</span>` : ''}`;
           return `<tr><td>${fmtTime(r.created_at)}</td>
             <td><span class="tag ${r.direction === 'inbound' ? 'in' : 'out'}">${r.direction === 'inbound' ? 'masuk' : 'keluar'}</span></td>
-            <td>${esc(r.phone_number)}</td>
+            <td>${kontak}</td>
             <td>${r.app_name ? esc(r.app_name) : '<span class="faint">gateway</span>'}</td>
-            <td>${bad ? `<span class="tag bad">${esc(r.status)}</span>` : `<span class="tag dim">${esc(r.status)}</span>`}</td></tr>`;
+            <td>${r.client_id ? esc(r.client_id) : '<span class="faint">—</span>'}</td>
+            <td>${bad ? `<span class="tag bad">${esc(r.status)}</span>` : `<span class="tag dim">${esc(r.status)}</span>`}
+              ${bad && r.error ? `<div class="faint" style="font-size:12px;margin-top:4px">${esc(r.error)}</div>` : ''}
+              ${h ? `<div class="faint" style="font-size:12px;margin-top:4px;max-width:360px">${esc(h.arti)}<br><b>Saran:</b> ${esc(h.saran)}</div>` : ''}</td></tr>`;
         }).join('')}</tbody></table></div>`
     : '<div class="wrapper"><div class="empty">Tidak ada pesan yang cocok dengan filter ini.</div></div>';
 
   const failRows = (fails || []).map((x) => `<tr><td>${esc(x.status)}</td><td>${x.c}</td></tr>`).join('');
+  const targetRows = (byTarget || []).map((x) => `<tr>
+      <td>${fmtTarget(x)}</td>
+      <td>${x.client_id ? `<a href="${esc(qs({ f: 'fail', client: x.client_id }))}">${esc(x.client_id)}</a>` : '<span class="faint">—</span>'}</td>
+      <td>${esc(String(x.status).replace('failed:', ''))}</td>
+      <td>${x.c}</td><td>${fmtTime(x.first_at)}</td><td>${fmtTime(x.last_at)}</td></tr>`).join('');
+  const hasClientData = (clients || []).length > 0;
 
   return layout({
     title: 'Lalu lintas pesan', active: '/messages', gatewayLabel,
     body: `<h1>Lalu lintas pesan</h1>
     <p class="sub">Catatan metadata: waktu, arah, kontak, dan hasil pengiriman. Isi pesan tidak disimpan.</p>
     <div class="filters">${f('all', 'Semua')}${f('in', 'Masuk')}${f('out', 'Keluar')}${f('fail', 'Gagal')}</div>
+    <form method="get" action="/messages" class="row" style="margin:10px 0">
+      <input type="hidden" name="f" value="${esc(filter)}">
+      <input type="text" name="q" value="${esc(q || '')}" placeholder="Cari nomor atau nama" style="width:210px">
+      <select name="client" style="width:190px">
+        <option value="">Semua klien</option>
+        ${(clients || []).map((c) => `<option value="${esc(c)}" ${c === client ? 'selected' : ''}>${esc(c)}</option>`).join('')}
+      </select>
+      <button class="btn" type="submit">Terapkan</button>
+      ${client || q ? `<a href="${esc(qs({ client: '', q: '' }))}">hapus filter</a>` : ''}
+    </form>
+    ${!hasClientData ? '<div class="note">Kolom <b>Klien</b> terisi untuk pesan keluar yang dikirim setelah gateway versi baru dijalankan; pesan lama tampil <span class="faint">—</span>.</div>' : ''}
     ${body}
     ${failRows ? `<h2>Penyebab kegagalan, 7 hari</h2>
       <div class="wrapper"><table><thead><tr><th>Penyebab</th><th>Jumlah</th></tr></thead>
-      <tbody>${failRows}</tbody></table></div>
+      <tbody>${failRows}</tbody></table></div>` : ''}
+    ${targetRows ? `<h2>Kegagalan per tujuan dan klien, 7 hari</h2>
+      <div class="wrapper"><table><thead><tr><th>Tujuan</th><th>Klien</th><th>Penyebab</th><th>Jumlah</th><th>Pertama</th><th>Terakhir</th></tr></thead>
+      <tbody>${targetRows}</tbody></table></div>
       <div class="note"><b>no_inbound_history</b> berarti gateway menolak mengirim ke kontak yang belum
-      pernah menghubungi lebih dulu. Ini perlindungan yang disengaja, bukan kerusakan.</div>` : ''}`
+      pernah menghubungi lebih dulu. Itu perlindungan yang disengaja, bukan kerusakan. Bila tujuannya
+      terus sama, sistem pengirim (kolom Klien) yang perlu diperiksa. Klien tampil kosong untuk pesan
+      yang dikirim sebelum pencatatan klien aktif.</div>` : ''}`
   });
 }
 

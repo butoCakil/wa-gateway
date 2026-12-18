@@ -150,6 +150,8 @@ function readBody(req, limit = 16 * 1024) {
 }
 const parseForm = (s) => Object.fromEntries(new URLSearchParams(s));
 
+const arr = (x) => (Array.isArray(x) ? x : []);
+
 // ---------- Server ----------
 const gatewayLabel = 'X200MA';
 let flash = null;      // pesan hasil tindakan, ditampilkan sekali
@@ -208,14 +210,19 @@ const server = http.createServer(async (req, res) => {
       return html(pages.overview({
         current, pulse, stats: db.stats(), procs,
         dailyLimit: ops.readEnvValue(CFG.gatewayEnv, 'WARMUP_DAILY_LIMIT'),
-        perApp: db.perApp(), daily: db.dailyOut(), gatewayLabel
+        perApp: db.perApp(), daily: db.dailyOut(), repeated: arr(db.repeatedFailures()), gatewayLabel
       }));
     }
 
     if (p === '/messages') {
-      const f = url.searchParams.get('f') || 'all';
+      const f = ['all', 'in', 'out', 'fail'].includes(url.searchParams.get('f')) ? url.searchParams.get('f') : 'all';
+      const client = (url.searchParams.get('client') || '').trim().slice(0, 64);
+      const qtext = (url.searchParams.get('q') || '').trim().slice(0, 64);
+      const rows = db.messages(150, { filter: f, client, q: qtext });
       return html(pages.messages({
-        rows: db.messages(150, f) || [], filter: f,
+        rows: Array.isArray(rows) ? rows : [], filter: f, client, q: qtext,
+        clients: arr(db.clientIds()),
+        byTarget: arr(db.failuresByTarget()),
         fails: db.failureBreakdown(), gatewayLabel
       }));
     }

@@ -112,6 +112,7 @@ function main() {
       const hasil = hold.handlePush({
         app: appName,
         sessionApp,
+        clientId: typeof payload.client_id === 'string' ? payload.client_id : undefined,
         to: payload.to,
         text: payload.text || '',
         media: media || undefined,
