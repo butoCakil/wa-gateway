@@ -1,6 +1,7 @@
 const pino = require('pino');
 const config = require('./config');
 const { initDb } = require('./db/connection');
+const { setDefaultAccount } = require('./db/messageLog');
 const { createMqttClient } = require('./mqtt/client');
 const { createPublishers } = require('./mqtt/publishers');
 const { createSessionStore } = require('./routing/sessionStore');
@@ -20,8 +21,9 @@ const log = pino({
 
 function main() {
   // 1. Database
-  initDb(config.dbPath);
-  log.info({ dbPath: config.dbPath }, 'SQLite siap');
+  initDb(config.dbPath, { accountId: config.accountId });
+  setDefaultAccount(config.accountId);
+  log.info({ dbPath: config.dbPath, accountId: config.accountId }, 'SQLite siap');
 
   // 1b. Folder media bersama (dipakai juga oleh wa-api)
   const mediaStore = createMediaStore(config.mediaDir);
@@ -32,11 +34,12 @@ function main() {
   const publishers = createPublishers(mqttClient);
 
   // 3. Komponen inti
-  const sessionStore = createSessionStore({ ttlMinutes: config.sessionTtlMinutes });
+  const sessionStore = createSessionStore({ ttlMinutes: config.sessionTtlMinutes, accountId: config.accountId });
   const limiter = createLimiter({
     perMinute: config.rateLimitPerMinute,
     warmupDailyLimit: config.warmupDailyLimit,
-    dayUtcOffsetHours: config.dayUtcOffsetHours
+    dayUtcOffsetHours: config.dayUtcOffsetHours,
+    accountId: config.accountId
   });
   const outbound = createOutboundQueue({ config, publishers, limiter, log, mediaStore });
   // router <-> holdQueue saling memanggil; dirakit dengan closure.
