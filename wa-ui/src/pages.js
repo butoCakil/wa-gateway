@@ -81,17 +81,21 @@ function healthCards(sys) {
 /* ---------- Grafik lalu lintas (Ringkasan) ---------- */
 const nf = (n) => Number(n).toLocaleString('id-ID', { maximumFractionDigits: 1 });
 
+// Warna deret grafik: biru, kuning, merah — sengaja berjauhan agar mudah dibedakan.
+const SER = { masuk: '#4aa3ff', keluar: '#f5c542', gagal: '#ff5d5d' };
+
 function trafficChart(ser, small = false) {
   // small = versi layar HP: kanvas lebih sempit supaya huruf sumbu tetap terbaca setelah diperkecil.
   const W = small ? 360 : 720, H = small ? 250 : 240, L = small ? 36 : 46, R = small ? 10 : 16, T = 14, B = small ? 28 : 30;
   const FS = small ? 11 : 13;
   const pts = ser.points, n = pts.length;
-  const peak = Math.max(1, ...pts.map((x) => Math.max(x.masuk, x.keluar)), ser.avg.masuk, ser.avg.keluar);
+  const keys = ['masuk', 'keluar'].concat(ser.total.gagal > 0 ? ['gagal'] : []); // gagal hanya bila ada
+  const peak = Math.max(1, ...keys.flatMap((k) => pts.map((d) => d[k]).concat(ser.base[k])));
   const step = Math.pow(10, Math.floor(Math.log10(peak)));
   const top = Math.ceil(peak / step) * step >= peak * 1.15 ? Math.ceil(peak / step) * step : Math.ceil((peak * 1.15) / step) * step;
   const x = (i) => L + (n === 1 ? 0 : (i * (W - L - R)) / (n - 1));
   const y = (v) => T + (H - T - B) * (1 - v / top);
-  const line = (k) => pts.map((d, i) => `${x(i).toFixed(1)},${y(d[k]).toFixed(1)}`).join(' ');
+  const line = (arr) => arr.map((v, i) => `${x(i).toFixed(1)},${y(v).toFixed(1)}`).join(' ');
 
   const grid = [0, 0.25, 0.5, 0.75, 1].map((f) => {
     const v = top * f;
@@ -101,19 +105,34 @@ function trafficChart(ser, small = false) {
   const every = n > 14 ? (small ? 4 : 3) : (small ? 2 : 1);
   const xl = pts.map((d, i) => (i % every === 0 || i === n - 1)
     ? `<text x="${x(i).toFixed(1)}" y="${H - 9}" text-anchor="middle" fill="var(--ink-faint)" font-size="${FS}" font-family="var(--mono)">${esc(d.label)}</text>` : '').join('');
-  const dots = (k, c) => pts.map((d, i) => `<circle cx="${x(i).toFixed(1)}" cy="${y(d[k]).toFixed(1)}" r="3" fill="${c}">
-      <title>${esc(d.full)} — masuk ${d.masuk}, keluar ${d.keluar}, gagal ${d.gagal}</title></circle>`).join('');
-  const avgLine = (k, c) => `<line x1="${L}" x2="${W - R}" y1="${y(ser.avg[k]).toFixed(1)}" y2="${y(ser.avg[k]).toFixed(1)}"
-      stroke="${c}" stroke-width="1.4" stroke-dasharray="6 5" opacity=".85"><title>Rata-rata ${k}: ${nf(ser.avg[k])} per ${ser.unit}</title></line>`;
+  const dots = (k) => pts.map((d, i) => `<circle cx="${x(i).toFixed(1)}" cy="${y(d[k]).toFixed(1)}" r="${small ? 2.5 : 3}" fill="${SER[k]}">
+      <title>${esc(d.full)} — masuk ${d.masuk}, keluar ${d.keluar}, gagal ${d.gagal} (rata-rata titik ini: masuk ${nf(ser.base.masuk[i])}, keluar ${nf(ser.base.keluar[i])}, gagal ${nf(ser.base.gagal[i])})</title></circle>`).join('');
+  // putus-putus = rata-rata di tiap titik sumbu X, bukan satu garis lurus
+  const avg = (k) => `<polyline points="${line(ser.base[k])}" fill="none" stroke="${SER[k]}" stroke-width="1.5" stroke-dasharray="5 4" opacity=".8" stroke-linejoin="round"/>`;
+  const main = (k) => `<polyline points="${line(pts.map((d) => d[k]))}" fill="none" stroke="${SER[k]}" stroke-width="2.2" stroke-linejoin="round"/>`;
 
   return `<svg viewBox="0 0 ${W} ${H}" style="width:100%;height:auto;display:block" role="img"
-      aria-label="Grafik pesan masuk dan keluar">
+      aria-label="Grafik pesan masuk, keluar, dan gagal">
     ${grid}${xl}
-    ${avgLine('masuk', 'var(--accent)')}${avgLine('keluar', 'var(--ok)')}
-    <polyline points="${line('masuk')}" fill="none" stroke="var(--accent)" stroke-width="2" stroke-linejoin="round"/>
-    <polyline points="${line('keluar')}" fill="none" stroke="var(--ok)" stroke-width="2" stroke-linejoin="round"/>
-    ${dots('masuk', 'var(--accent)')}${dots('keluar', 'var(--ok)')}
+    ${keys.map(avg).join('')}${keys.map(main).join('')}${keys.map(dots).join('')}
   </svg>`;
+}
+
+/** Teks log grafik (untuk tombol salin): satu baris per titik sumbu X. */
+function chartLogText(ser, selLabel) {
+  const head = [`Lalu lintas pesan — ${selLabel} — ${ser.range === '24j' ? '24 jam terakhir (per jam)' : '14 hari terakhir (per hari)'}`,
+    `Rata-rata: ${ser.base.note}`,
+    ['waktu', 'masuk', 'keluar', 'gagal', 'rata2_masuk', 'rata2_keluar', 'rata2_gagal'].join('\t')];
+  const rows = ser.points.map((d, i) => [d.full, d.masuk, d.keluar, d.gagal,
+    nf(ser.base.masuk[i]), nf(ser.base.keluar[i]), nf(ser.base.gagal[i])].join('\t'));
+  rows.push(['TOTAL', ser.total.masuk, ser.total.keluar, ser.total.gagal, '', '', ''].join('\t'));
+  return head.concat(rows).join('\n');
+}
+
+/** Tombol + area teks tersembunyi yang disalin ke papan klip oleh skrip di layout(). */
+function copyBtn(id, text, label = 'Salin log') {
+  return `<button type="button" class="btn" data-copy="${id}">${esc(label)}</button>
+    <textarea id="${id}" readonly aria-hidden="true" tabindex="-1" style="position:absolute;left:-9999px;top:0;width:1px;height:1px">${esc(text)}</textarea>`;
 }
 
 function trafficSection({ ser, usage, apps, sel }) {
@@ -168,9 +187,9 @@ function trafficSection({ ser, usage, apps, sel }) {
         <noscript><button class="btn">Terapkan</button></noscript>
       </form></div>
     <div class="grid">
-      <div class="card"><div class="k">Masuk</div><div class="v">${ser.total.masuk}</div>
+      <div class="card"><div class="k">Masuk</div><div class="v" style="color:${SER.masuk}">${ser.total.masuk}</div>
         <div class="n">rata-rata ${nf(ser.avg.masuk)} per ${ser.unit}</div></div>
-      <div class="card"><div class="k">Keluar</div><div class="v ok">${ser.total.keluar}</div>
+      <div class="card"><div class="k">Keluar</div><div class="v" style="color:${SER.keluar}">${ser.total.keluar}</div>
         <div class="n">rata-rata ${nf(ser.avg.keluar)} per ${ser.unit}</div></div>
       <div class="card"><div class="k">Gagal</div><div class="v ${ser.total.gagal ? 'crit' : ''}">${ser.total.gagal}</div>
         <div class="n">rata-rata ${nf(ser.avg.gagal)} per ${ser.unit}</div></div>
@@ -181,10 +200,12 @@ function trafficSection({ ser, usage, apps, sel }) {
       <div class="faint" style="font-size:12px;margin-bottom:6px">${esc(selLabel)} · jam/hari mengikuti waktu setempat
         · sumbu bawah: ${ser.unit === 'jam' ? 'jam' : 'tanggal'}</div>
       <div class="chart-d">${trafficChart(ser)}</div><div class="chart-m">${trafficChart(ser, true)}</div>
-      <div style="display:flex;gap:16px;flex-wrap:wrap;font-size:12px;margin-top:6px;color:var(--ink-dim)">
-        <span><b style="color:var(--accent)">━</b> masuk</span>
-        <span><b style="color:var(--ok)">━</b> keluar (terkirim)</span>
-        <span>╌╌ garis putus-putus: rata-rata per ${ser.unit}</span>
+      <div style="display:flex;gap:16px;flex-wrap:wrap;font-size:12px;margin-top:6px;color:var(--ink-dim);align-items:center">
+        <span><b style="color:${SER.masuk}">━</b> masuk</span>
+        <span><b style="color:${SER.keluar}">━</b> keluar (terkirim)</span>
+        ${ser.total.gagal > 0 ? `<span><b style="color:${SER.gagal}">━</b> gagal</span>` : ''}
+        <span>╌╌ putus-putus: ${esc(ser.base.note)}</span>
+        <span style="margin-left:auto">${copyBtn('log-grafik', chartLogText(ser, selLabel))}</span>
       </div>
     </div>
     <h3 style="margin:16px 0 6px;font-size:14px">Pemakaian per aplikasi/layanan, ${per}</h3>
@@ -292,12 +313,17 @@ function messages({ rows, filter, client, q, page, hasNext, clients, byTarget, f
       <td>${esc(String(x.status).replace('failed:', ''))}</td>
       <td>${x.c}</td><td>${fmtTime(x.first_at)}</td><td>${fmtTime(x.last_at)}</td></tr>`).join('');
   const hasClientData = (clients || []).length > 0;
+  const logText = ['waktu\tarah\tkontak\taplikasi\tklien\tstatus\terror'].concat(rows.map((r) => [
+    fmtTime(r.created_at), r.direction === 'inbound' ? 'masuk' : r.direction === 'forward' ? 'diteruskan' : 'keluar',
+    [r.phone_number, r.push_name, r.real_phone].filter(Boolean).join(' / '), r.app_name || 'gateway',
+    r.client_id || '', r.status || '', r.error || ''].join('\t'))).join('\n');
 
   return layout({
     title: 'Lalu lintas pesan', active: '/messages', gatewayLabel,
     body: `<h1>Lalu lintas pesan</h1>
     <p class="sub">Catatan metadata: waktu, arah, kontak, dan hasil pengiriman. Isi pesan tidak disimpan.</p>
-    <div class="filters">${f('all', 'Semua')}${f('in', 'Masuk')}${f('out', 'Keluar')}${f('fail', 'Gagal')}${f('fwd', 'Diteruskan')}</div>
+    <div class="filters" style="align-items:center;flex-wrap:wrap">${f('all', 'Semua')}${f('in', 'Masuk')}${f('out', 'Keluar')}${f('fail', 'Gagal')}${f('fwd', 'Diteruskan')}
+      <span style="margin-left:auto">${rows.length ? copyBtn('log-lalin', logText, 'Salin log halaman ini') : ''}</span></div>
     <form method="get" action="/messages" class="row" style="margin:10px 0">
       <input type="hidden" name="f" value="${esc(filter)}">
       <input type="text" name="q" value="${esc(q || '')}" placeholder="Cari nomor atau nama" style="width:210px">
@@ -864,6 +890,49 @@ function control({ procs, dailyLimit, allowed, flash, gatewayLabel }) {
   });
 }
 
+/* ---------- Log sistem (explorer) ---------- */
+function logExplorer({ entries, sel, result, n, gatewayLabel }) {
+  const ago = (ms) => {
+    if (!ms) return '—';
+    const m = Math.round((Date.now() - ms) / 60000);
+    return m < 1 ? 'baru saja' : m < 60 ? `${m} mnt lalu` : m < 1440 ? `${Math.round(m / 60)} jam lalu` : `${Math.round(m / 1440)} hari lalu`;
+  };
+  const size = (b) => (b == null ? '—' : b < 1024 ? `${b} B` : b < 1048576 ? `${(b / 1024).toFixed(1)} KB` : `${(b / 1048576).toFixed(1)} MB`);
+  const href = (e) => `/logs?name=${encodeURIComponent(e.name)}&kind=${e.kind}${n !== 200 ? `&n=${n}` : ''}`;
+  const list = entries.map((e) => {
+    const on = sel && e.name === sel.name && e.kind === sel.kind;
+    const warn = e.kind === 'err' && e.size > 0;
+    return `<a class="lg ${on ? 'on' : ''}" href="${esc(href(e))}">
+      <span class="lg-n">${warn ? '<i class="dotw"></i>' : ''}${esc(e.name)}</span>
+      <span class="lg-k">${e.kind === 'err' ? 'error' : 'keluaran'} · ${size(e.size)} · ${ago(e.mtime)}</span></a>`;
+  }).join('');
+  const lines = result && result.ok ? result.lines : [];
+  const text = sel ? `[${sel.name} · ${sel.kind === 'err' ? 'error' : 'keluaran'}] ${lines.length} baris terakhir\n${lines.join('\n')}` : '';
+  const nOpts = [100, 200, 500, 1000].map((v) => `<option value="${v}"${v === n ? ' selected' : ''}>${v} baris</option>`).join('');
+  const pane = !sel
+    ? '<div class="empty">Pilih log di daftar.</div>'
+    : `<div class="lg-head"><div><b>${esc(sel.name)}</b> <span class="faint">${sel.kind === 'err' ? 'log error' : 'log keluaran'}${result && result.ok ? ` · ${esc(result.file)}` : ''}</span></div>
+        <div class="row">
+          <form method="get" action="/logs" class="row" style="gap:6px">
+            <input type="hidden" name="name" value="${esc(sel.name)}"><input type="hidden" name="kind" value="${sel.kind}">
+            <select name="n" onchange="this.form.submit()" style="width:auto">${nOpts}</select>
+          </form>
+          ${lines.length ? copyBtn('log-sistem', text) : ''}
+        </div></div>
+      ${result && result.ok
+        ? (lines.length
+            ? `<pre class="lg-pre">${lines.map(esc).join('\n')}</pre>`
+            : '<div class="empty">Log kosong.</div>')
+        : `<div class="empty">${esc(result ? result.msg : 'Log tidak tersedia')}</div>`}`;
+  return layout({
+    title: 'Log sistem', active: '/logs', gatewayLabel,
+    body: `<h1>Log sistem</h1>
+    <p class="sub">Log error dan keluaran tiap proses gateway. Token dan kode panjang disamarkan. Titik kuning = log error tidak kosong.</p>
+    <div class="lg-wrap"><div class="lg-list">${list || '<div class="empty">Daftar proses tidak terbaca.</div>'}</div>
+      <div class="lg-pane">${pane}</div></div>`
+  });
+}
+
 /* ---------- Log proses ---------- */
 function logs({ name, kind, result, gatewayLabel }) {
   const body = result.ok
@@ -882,4 +951,4 @@ function logs({ name, kind, result, gatewayLabel }) {
   });
 }
 
-module.exports = { logs, overview, messages, contacts, pairing, apps, integrations, config, control };
+module.exports = { logExplorer, logs, overview, messages, contacts, pairing, apps, integrations, config, control };

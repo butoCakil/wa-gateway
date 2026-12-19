@@ -217,7 +217,7 @@ async function sysStatus() {
 }
 
 // ---------- Server ----------
-const gatewayLabel = (process.env.GATEWAY_LABEL || 'X200MA').trim();
+const gatewayLabel = (process.env.GATEWAY_LABEL || '').trim();
 let flash = null;      // pesan hasil tindakan, ditampilkan sekali
 let lastToken = null;     // token acak dari halaman Aplikasi; ditampilkan sekali
 let lastApiToken = null;  // token klien API; ditampilkan sekali, hanya hash yang disimpan
@@ -622,6 +622,29 @@ const server = http.createServer(async (req, res) => {
         procs, dailyLimit: ops.readEnvValue(CFG.gatewayEnv, 'WARMUP_DAILY_LIMIT') || registry.editableFor('gateway').WARMUP_DAILY_LIMIT.def,
         allowed: CFG.pm2Apps, flash: f, gatewayLabel
       }));
+    }
+
+    if (p === '/logs' && req.method === 'GET') {
+      const procs = (await ops.pm2ListCached()) || [];
+      const fsx = require('fs');
+      const entries = [];
+      for (const pr of procs) {
+        for (const kind of ['err', 'out']) {
+          const file = kind === 'err' ? pr.errLog : pr.outLog;
+          let st = null;
+          try { st = file ? fsx.statSync(file) : null; } catch { st = null; }
+          entries.push({ name: pr.name, kind, file, size: st ? st.size : null, mtime: st ? st.mtimeMs : null });
+        }
+      }
+      // error lebih dulu agar yang paling perlu dilihat ada di atas
+      entries.sort((a, b) => (a.kind === b.kind ? a.name.localeCompare(b.name) : a.kind === 'err' ? -1 : 1));
+      const n = [100, 200, 500, 1000].includes(parseInt(url.searchParams.get('n'), 10)) ? parseInt(url.searchParams.get('n'), 10) : 200;
+      const wantName = String(url.searchParams.get('name') || '');
+      const wantKind = url.searchParams.get('kind') === 'out' ? 'out' : 'err';
+      // hanya log milik proses PM2 yang dikenal; nama bebas dari pengguna tidak pernah dipakai sebagai path
+      const sel = entries.find((e) => e.name === wantName && e.kind === wantKind) || entries.find((e) => e.name === 'wa-gateway' && e.kind === 'err') || entries[0] || null;
+      const result = sel ? ops.tailLog(sel.file, n) : null;
+      return html(pages.logExplorer({ entries, sel, result, n, gatewayLabel }));
     }
 
     if (p === '/control/logs' && req.method === 'GET') {
