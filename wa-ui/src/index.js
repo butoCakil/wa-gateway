@@ -366,7 +366,7 @@ const server = http.createServer(async (req, res) => {
       } else {
         daftar.push({ name: nama, label: label || nama });
         const r = ops.writeApps(CFG.gatewayEnv, daftar);
-        if (r.ok) r.msg = `Aplikasi "${nama}" ditambahkan — jalankan ulang gateway agar berlaku.`;
+        if (r.ok) r.msg = `Aplikasi "${nama}" ditambahkan — gateway memuatnya otomatis dalam beberapa detik.`;
         log.warn({ nama, ok: r.ok }, 'Tambah aplikasi dari panel');
         flash = r;
       }
@@ -378,7 +378,7 @@ const server = http.createServer(async (req, res) => {
       const nama = String(form.name || '').trim();
       const sisa = ops.readApps(CFG.gatewayEnv).filter((a) => a.name !== nama);
       const r = ops.writeApps(CFG.gatewayEnv, sisa);
-      if (r.ok) r.msg = `Aplikasi "${nama}" dihapus — jalankan ulang gateway agar berlaku.`;
+      if (r.ok) r.msg = `Aplikasi "${nama}" dihapus — gateway memuatnya otomatis dalam beberapa detik.`;
       log.warn({ nama, ok: r.ok }, 'Hapus aplikasi dari panel');
       flash = r;
       return redirect('/apps');
@@ -460,7 +460,7 @@ const server = http.createServer(async (req, res) => {
         flash = {
           ok: true,
           msg: form.webhook_url
-            ? `Aplikasi "${id}" ditambahkan. Token di bawah — salin sekarang. Jalankan ulang gateway agar muncul di menu pilihan.`
+            ? `Aplikasi "${id}" ditambahkan. Token di bawah — salin sekarang. Gateway memuatnya otomatis dalam beberapa detik.`
             : `Aplikasi "${id}" ditambahkan. Token di bawah — salin sekarang. Siap dipakai, tanpa perlu restart.`
         };
       } else {
@@ -542,7 +542,7 @@ const server = http.createServer(async (req, res) => {
         flash = {
           ok: true,
           msg: `Aplikasi "${id}" diperbarui; wa-api langsung memakainya.` +
-            (daftarApp ? ' Daftar aplikasi gateway ikut berubah — jalankan ulang wa-gateway agar menu pilihan mengikuti.' : '')
+            (daftarApp ? ' Daftar aplikasi gateway ikut berubah dan dimuat otomatis.' : '')
         };
       } else flash = { ok: false, msg: r.msg };
       log.warn({ id, ok: r.ok }, 'Ubah klien API dari panel');

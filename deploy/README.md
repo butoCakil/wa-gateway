@@ -30,7 +30,7 @@ Dibandingkan dengan commit acuan (commit yang terakhir diterapkan):
 - Hanya VM yang berubah: **dipertahankan** dan masuk daftar untuk disinkronkan ke repo.
 - Keduanya berubah: VM dipertahankan, versi repo disimpan sebagai `<berkas>.repo-baru`.
 
-Tidak pernah disentuh: `.env`, `clients.json`, `data/`, `auth_session/`, `node_modules`, log, `wa-media`.
+Tidak pernah disentuh: `.env`, `clients.json`, `data/`, `auth_session/`, `accounts.json`, `auth_akun/`, `node_modules`, log, `wa-media`.
 
 ## Pengaman
 

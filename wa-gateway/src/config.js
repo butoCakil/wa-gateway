@@ -39,14 +39,52 @@ try {
   console.warn(`[config] ROUTE_PATTERNS_JSON tidak valid (${err.message}) — pola klaim dinonaktifkan.`);
 }
 
-let appLabels = {};
+const appLabels = {};
 try {
-  appLabels = JSON.parse(process.env.APP_LABELS_JSON || '{}');
+  Object.assign(appLabels, JSON.parse(process.env.APP_LABELS_JSON || '{}'));
 } catch {
   console.warn('[config] APP_LABELS_JSON bukan JSON valid — label menu memakai nama app apa adanya.');
 }
 
+/** Ganti isi array/objek tanpa mengganti referensinya (dipakai bersama modul lain). */
+function replaceArray(arr, next) {
+  arr.splice(0, arr.length, ...next);
+}
+function replaceObject(obj, next) {
+  for (const k of Object.keys(obj)) delete obj[k];
+  Object.assign(obj, next);
+}
+
+/**
+ * Muat ulang daftar app dari .env TANPA restart (REGISTERED_APPS,
+ * APP_LABELS_JSON, MENU_HIDDEN_APPS). Panel mengubah REGISTERED_APPS saat
+ * klien wa-api ber-webhook ditambah; dulu itu menuntut restart wa-gateway,
+ * yang kini akan memutus SEMUA nomor. Pengaturan lain tetap butuh restart.
+ * @returns {boolean} true bila ada yang berubah
+ */
+function reloadApps(envFile) {
+  let parsed;
+  try {
+    parsed = require('dotenv').parse(require('fs').readFileSync(envFile));
+  } catch {
+    return false;
+  }
+  const nextApps = String(parsed.REGISTERED_APPS || '').split(',').map((s) => s.trim()).filter(Boolean);
+  if (nextApps.length === 0) return false; // jangan pernah mengosongkan daftar app
+  const nextHidden = String(parsed.MENU_HIDDEN_APPS || '').split(',').map((x) => x.trim()).filter(Boolean);
+  let nextLabels = appLabels;
+  try {
+    nextLabels = JSON.parse(parsed.APP_LABELS_JSON || '{}');
+  } catch { /* label lama tetap dipakai */ }
+  const before = JSON.stringify([apps, menuHiddenApps, appLabels]);
+  replaceArray(apps, nextApps);
+  replaceArray(menuHiddenApps, nextHidden);
+  if (nextLabels !== appLabels) replaceObject(appLabels, nextLabels);
+  return JSON.stringify([apps, menuHiddenApps, appLabels]) !== before;
+}
+
 module.exports = {
+  reloadApps,
   mqtt: {
     url: required('MQTT_URL'),
     username: process.env.MQTT_USERNAME || undefined,
@@ -104,6 +142,10 @@ module.exports = {
   showTyping: (process.env.SHOW_TYPING || '1') === '1',
   dbPath: process.env.DB_PATH || 'data/gateway.db',
   authDir: process.env.AUTH_DIR || 'auth_session',
+  // Multi-nomor: daftar akun tambahan dan folder sesi masing-masing
+  // (<AUTH_ACCOUNTS_DIR>/<id akun>/). Akun bawaan tetap memakai AUTH_DIR.
+  accountsFile: process.env.ACCOUNTS_FILE || 'accounts.json',
+  authAccountsDir: process.env.AUTH_ACCOUNTS_DIR || 'auth_akun',
   // Folder media bersama dengan wa-api (inbound/ dan outbound/ di dalamnya).
   mediaDir: process.env.MEDIA_DIR || '/home/ben/wa-media',
   // Media masuk lebih besar dari ini tidak diunduh; app tetap diberi tahu

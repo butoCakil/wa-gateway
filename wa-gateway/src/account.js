@@ -5,15 +5,17 @@ const { createHoldQueue } = require('./routing/holdQueue');
 const { createRouter } = require('./routing/autoDetect');
 const { startBaileys } = require('./baileys/connection');
 const { isValidId } = require('./media/store');
+const { logMessage } = require('./db/messageLog');
 
 /**
  * Satu "unit akun" = satu nomor WhatsApp beserta semua komponen yang
  * melekat padanya: soket Baileys, antrean kirim, pembatas (rate limit &
  * batas harian), sesi routing, dan pesan tertahan.
  *
- * Multi-nomor tahap 2 (Des 2026): seluruh isi main() lama dipindah ke sini
- * tanpa mengubah perilaku. Proses masih menjalankan SATU unit (ACCOUNT_ID,
- * folder AUTH_DIR). Tahap 3 menambah unit lain dari accounts.json.
+ * Multi-nomor (Des 2026): unit akun bawaan (ACCOUNT_ID, AUTH_DIR) selalu
+ * berjalan; unit lain dibuat dari accounts.json (lihat accounts.js).
+ * Setiap unit hanya melihat app miliknya (`ownsApp`), jadi menu /app,
+ * route query, dan penerusan pesan masuk dibatasi pada app nomor itu.
  *
  * @param {object} p
  * @param {object} p.config      - config bersama
@@ -24,12 +26,27 @@ const { isValidId } = require('./media/store');
  * @param {object} p.log
  * @param {(status:string, extra?:object) => void} p.onStatus - status koneksi akun
  * @param {(qr:string|null) => void} [p.onQr]
+ * @param {(name:string) => boolean} [p.ownsApp]   - app milik akun ini (bawaan: semua)
+ * @param {(msg:object) => boolean} [p.isOwnNumber] - pesan dari nomor gateway sendiri?
+ * @param {(id:{jid:string|null, lid:string|null}) => void} [p.onIdentity] - identitas soket saat tersambung
+ * @param {boolean} [p.failWhenLoggedOut] - logout => pesan gagal `account_offline` (akun mitra)
  */
-function createAccountUnit({ config: sharedConfig, accountId, authDir, publishers, mediaStore, log: baseLog, onStatus, onQr }) {
+function createAccountUnit({
+  config: sharedConfig, accountId, authDir, publishers, mediaStore, log: baseLog,
+  onStatus, onQr, ownsApp = () => true, isOwnNumber = () => false, onIdentity = () => {},
+  failWhenLoggedOut = false
+}) {
   // Salinan config dengan identitas akun ini. Fungsi di config (appLabel,
   // isHiddenFromMenu, matchRoutePattern) tidak memakai `this`, jadi aman disalin.
+  // `apps` dihitung setiap kali dibaca: daftar app bisa dimuat ulang tanpa restart.
   const config = { ...sharedConfig, accountId, authDir };
+  Object.defineProperty(config, 'apps', {
+    get: () => sharedConfig.apps.filter((a) => ownsApp(a)),
+    enumerable: true
+  });
   const log = baseLog;
+  let state = 'offline';
+  let baileys = null;
 
   const sessionStore = createSessionStore({ ttlMinutes: config.sessionTtlMinutes, accountId });
   const limiter = createLimiter({
@@ -99,6 +116,15 @@ function createAccountUnit({ config: sharedConfig, accountId, authDir, publisher
       });
       return;
     }
+    if (outbound.isOffline()) {
+      // Nomor logout/dinonaktifkan: gagal segera, tidak ditahan, tidak dialihkan.
+      publishers.outboundAck(appName, { request_id: payload.request_id, status: 'failed', reason: 'account_offline' });
+      logMessage({
+        direction: 'outbound', phone: String(payload.to), app: appName,
+        status: 'failed:account_offline', clientId: payload.client_id, account: accountId
+      });
+      return;
+    }
     const sessionApp = resolveSessionApp(appName, payload.client_id);
     const jid = outbound.resolveJid(payload.to);
     // Nomor baru: pembalas pertama mengklaim sesi (sebelum keputusan tahan).
@@ -122,16 +148,40 @@ function createAccountUnit({ config: sharedConfig, accountId, authDir, publisher
     router.handleRouteReply(appName, payload);
   }
 
+  function setState(status, extra) {
+    state = status;
+    if (failWhenLoggedOut && status === 'offline' && extra && extra.reason === 'logged-out') {
+      outbound.setOffline('account_offline');
+    }
+    onStatus(status, extra);
+  }
+
+  /** Identitas soket sendiri: "628xx:12@s.whatsapp.net" -> "628xx@s.whatsapp.net", sama untuk @lid. */
+  function bareJid(j) {
+    if (!j) return null;
+    const [user, server] = String(j).split('@');
+    return server ? `${user.split(':')[0]}@${server}` : null;
+  }
+
   function start() {
-    startBaileys({
+    baileys = startBaileys({
       config,
       log,
-      onStatus,
+      onStatus: setState,
       onQr,
-      onSocketReady: (sock) => outbound.setSocket(sock),
+      onSocketReady: (sock) => {
+        const u = sock.user || {};
+        onIdentity({ jid: bareJid(u.id), lid: bareJid(u.lid) });
+        outbound.setSocket(sock);
+      },
       onSocketDown: () => outbound.clearSocket(),
       mediaStore,
       onMessage: (msg) => {
+        // Pesan dari nomor gateway lain (akun sendiri) diabaikan supaya tidak berputar.
+        if (isOwnNumber(msg)) {
+          log.debug({ from: msg.from }, 'Pesan dari nomor gateway sendiri — diabaikan');
+          return;
+        }
         router.handleInbound(msg).catch((err) =>
           log.error({ err: err.message }, 'handleInbound error')
         );
@@ -139,7 +189,23 @@ function createAccountUnit({ config: sharedConfig, accountId, authDir, publisher
     });
   }
 
-  return { accountId, start, handleOutbound, handleRouteReply };
+  /** Hentikan unit (akun dinonaktifkan/dihapus). Sesi tetap tersimpan; pesan berikutnya gagal. */
+  function stop(reason = 'account_offline') {
+    if (baileys) baileys.stop();
+    baileys = null;
+    hold.stop();
+    outbound.setOffline(reason);
+    state = 'stopped';
+  }
+
+  return {
+    accountId,
+    start,
+    stop,
+    handleOutbound,
+    handleRouteReply,
+    getState: () => state
+  };
 }
 
 module.exports = { createAccountUnit };

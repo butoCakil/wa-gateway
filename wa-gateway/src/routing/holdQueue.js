@@ -278,10 +278,17 @@ function createHoldQueue({ config, sessionStore, outbound, publishers, isRecentl
     }
   }
 
+  let timer = null;
+  function stop() {
+    if (timer) clearInterval(timer);
+    timer = null;
+  }
+
   function start() {
     const every = Math.max(config.holdTickSeconds, 5) * 1000;
     setTimeout(safeTick, 10 * 1000); // pulihkan sisa antrean setelah restart
-    return setInterval(safeTick, every);
+    timer = setInterval(safeTick, every);
+    return timer;
   }
 
   function safeTick() {
@@ -292,7 +299,7 @@ function createHoldQueue({ config, sessionStore, outbound, publishers, isRecentl
     }
   }
 
-  return { handlePush, handleNoticeReply, onSwitched, tick, start, countHeld };
+  return { handlePush, handleNoticeReply, onSwitched, tick, start, stop, countHeld };
 }
 
 module.exports = { createHoldQueue };

@@ -18,6 +18,21 @@ function createPublishers(mqttClient) {
     qr(qrString) {
       mqttClient.publish('wa/gateway/qr', { qr: qrString || null, timestamp: new Date().toISOString() }, { retain: true });
     },
+    // Multi-nomor: status & QR per akun, retained (dibaca panel dan watchdog).
+    accountStatus(accountId, status, extra = {}) {
+      mqttClient.publish(
+        `wa/account/${accountId}/status`,
+        { account: accountId, status, timestamp: new Date().toISOString(), ...extra },
+        { retain: true }
+      );
+    },
+    accountQr(accountId, qrString) {
+      mqttClient.publish(
+        `wa/account/${accountId}/qr`,
+        { account: accountId, qr: qrString || null, timestamp: new Date().toISOString() },
+        { retain: true }
+      );
+    },
     inboundApp(appName, msg) {
       mqttClient.publish(`wa/inbound/${appName}`, msg);
     },

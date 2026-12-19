@@ -3,3 +3,5 @@ node_modules/
 auth_session/
 data/
 *.log
+accounts.json
+auth_akun/
