@@ -212,6 +212,66 @@ function appFilter(app) {
 const pad2 = (n) => String(n).padStart(2, '0');
 const isoLocal = (ms) => new Date(ms).toISOString();
 
+/**
+ * Garis rata-rata untuk grafik: nilai rata-rata TIAP TITIK sumbu X.
+ *  - grafik 24 jam: rata-rata tiap jam dalam sehari, dari 14 hari penuh sebelum hari ini;
+ *  - grafik 14 hari: rata-rata tiap hari dalam pekan (Sen..Min), dari 8 pekan penuh sebelum hari ini.
+ * Hari yang belum berjalan (hari ini) tidak ikut agar rata-rata tidak turun karena data belum lengkap.
+ * Bila data baru ada sejak N hari, pembaginya N (bukan seluruh jendela).
+ * Mengembalikan { masuk:[], keluar:[], gagal:[], note } sejajar dengan keys.
+ */
+function baseline(hourly, keys, app) {
+  const off = dayOffsetHours();
+  const sg = (n) => `${n >= 0 ? '+' : ''}${n}`;
+  const days = hourly ? 14 : 56;
+  const win = one(`SELECT datetime('now','${sg(off)} hours','start of day','-${days} days','${sg(-off)} hours') s,
+                          datetime('now','${sg(off)} hours','start of day','${sg(-off)} hours') e`);
+  const zero = () => keys.map(() => 0);
+  const empty = { masuk: zero(), keluar: zero(), gagal: zero(),
+    note: hourly ? 'rata-rata tiap jam, dari 14 hari sebelumnya' : 'rata-rata tiap hari dalam pekan, dari 8 pekan sebelumnya' };
+  if (!win) return empty;
+  const f = appFilter(app);
+  const bucket = hourly
+    ? `strftime('%H', created_at,'${sg(off)} hours')`
+    : `date(created_at,'${sg(off)} hours')`;
+  const rows = q(
+    `SELECT ${bucket} b, SUM(direction='${app ? 'forward' : 'inbound'}') masuk,
+            SUM(direction='outbound' AND status='sent') keluar,
+            SUM(direction='outbound' AND status LIKE 'failed:%') gagal
+     FROM message_log WHERE created_at >= ? AND created_at < ?${f.sql} GROUP BY b`, [win.s, win.e, ...f.params]);
+  const first = one('SELECT MIN(created_at) f FROM message_log WHERE created_at >= ? AND created_at < ?', [win.s, win.e]);
+  if (!Array.isArray(rows) || !first || !first.f) return empty;
+  const toMs = (t) => Date.parse(t.replace(' ', 'T') + 'Z');
+  const wsMs = toMs(win.s), weMs = toMs(win.e);
+  const firstDay = Math.max(wsMs, Math.floor((toMs(first.f) + off * 3600e3) / 86400e3) * 86400e3 - off * 3600e3);
+  const m = new Map(rows.map((r) => [r.b, r]));
+  const cols = ['masuk', 'keluar', 'gagal'];
+  const res = { masuk: zero(), keluar: zero(), gagal: zero(), note: empty.note };
+
+  if (hourly) {
+    const nDays = Math.max(1, Math.round((weMs - firstDay) / 86400e3));
+    keys.forEach((k, i) => {
+      const r = m.get(k.key.slice(11)) || {};
+      cols.forEach((c) => { res[c][i] = (r[c] || 0) / nDays; });
+    });
+  } else {
+    const sum = Array.from({ length: 7 }, () => ({ masuk: 0, keluar: 0, gagal: 0 }));
+    const cnt = Array(7).fill(0);
+    for (let t = firstDay; t < weMs; t += 86400e3) {
+      const d = new Date(t + off * 3600e3).toISOString().slice(0, 10);
+      const wd = new Date(d + 'T00:00:00Z').getUTCDay();
+      cnt[wd] += 1;
+      const r = m.get(d) || {};
+      cols.forEach((c) => { sum[wd][c] += r[c] || 0; });
+    }
+    keys.forEach((k, i) => {
+      const wd = new Date(k.key + 'T00:00:00Z').getUTCDay();
+      cols.forEach((c) => { res[c][i] = cnt[wd] ? sum[wd][c] / cnt[wd] : 0; });
+    });
+  }
+  return res;
+}
+
 function series(range, app) {
   const off = dayOffsetHours();
   const nowLocal = Date.now() + off * 3600e3;
@@ -249,8 +309,9 @@ function series(range, app) {
     return { label: k.label, full: k.full, masuk: r.masuk || 0, keluar: r.keluar || 0, gagal: r.gagal || 0 };
   });
   const sum = (c) => out.reduce((a, x) => a + x[c], 0);
+  const base = baseline(hourly, keys, app);
   return {
-    range: hourly ? '24j' : '14h', unit: hourly ? 'jam' : 'hari', points: out,
+    range: hourly ? '24j' : '14h', unit: hourly ? 'jam' : 'hari', points: out, base,
     total: { masuk: sum('masuk'), keluar: sum('keluar'), gagal: sum('gagal') },
     avg: { masuk: sum('masuk') / n, keluar: sum('keluar') / n, gagal: sum('gagal') / n }
   };

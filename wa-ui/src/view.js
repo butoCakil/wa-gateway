@@ -117,6 +117,18 @@ code{font-family:var(--mono);background:var(--raised);padding:1px 5px;border-rad
 pre{font-family:var(--mono);font-size:12px;background:var(--bg);border:1px solid var(--line);
  border-radius:4px;padding:12px;overflow:auto;color:var(--ink-dim)}
 
+.lg-wrap{display:grid;grid-template-columns:260px 1fr;gap:14px;align-items:start}
+.lg-list{display:flex;flex-direction:column;gap:4px;background:var(--surface);border:1px solid var(--line);border-radius:6px;padding:6px}
+.lg{display:block;padding:8px 10px;border-radius:4px;color:var(--ink-dim)}
+.lg:hover{background:var(--raised);text-decoration:none}
+.lg.on{background:var(--raised);color:var(--ink);box-shadow:inset 2px 0 0 var(--accent)}
+.lg-n{display:block;font-family:var(--mono);font-size:13px}
+.lg-k{display:block;font-size:11px;color:var(--ink-faint);margin-top:2px}
+.dotw{display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--warn);margin-right:6px}
+.lg-pane{background:var(--surface);border:1px solid var(--line);border-radius:6px;min-width:0}
+.lg-head{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;padding:10px 12px;border-bottom:1px solid var(--line)}
+.lg-pre{margin:0;border:0;border-radius:0 0 6px 6px;max-height:70vh;overflow:auto;white-space:pre-wrap;word-break:break-word;font-size:12px}
+@media (max-width:760px){.lg-wrap{grid-template-columns:1fr}.lg-list{flex-direction:row;overflow-x:auto}.lg{flex:none;min-width:150px}}
 .mnav{display:none}
 .chart-m{display:none}
 @media (max-width:760px){
@@ -224,6 +236,7 @@ function layout({ title, active, body, gatewayLabel }) {
     ['/apps', 'Aplikasi'],
     ['/integrations', 'Integrasi'],
     ['/config', 'Konfigurasi'],
+    ['/logs', 'Log sistem'],
     ['/control', 'Kontrol']
   ];
   return `<!doctype html><html lang="id"><head><meta charset="utf-8">
@@ -232,9 +245,9 @@ function layout({ title, active, body, gatewayLabel }) {
 <title>${esc(title)} · Panel WA Gateway</title><style>${CSS}</style></head><body>
 <div class="shell">
   <aside class="rail">
-    <div class="brand"><b>WA Gateway</b><span>${esc(gatewayLabel || 'X200MA')}</span></div>
+    <div class="brand"><b>Gateway WA</b>${gatewayLabel ? `<span>${esc(gatewayLabel)}</span>` : ''}</div>
     <nav>${nav.map(([h, l]) => `<a href="${h}" ${h === active ? 'class="on"' : ''}>${esc(l)}</a>`).join('')}</nav>
-    <details class="mnav"><summary><span class="ico">☰</span><b>${esc(gatewayLabel || 'WA Gateway')}</b>
+    <details class="mnav"><summary><span class="ico">☰</span><b>Gateway WA</b>
       <span class="cur">${esc((nav.find(([h]) => h === active) || [0, title])[1])}</span></summary>
       <div class="items">${nav.map(([h, l]) => `<a href="${h}" ${h === active ? 'class="on"' : ''}>${esc(l)}</a>`).join('')}
       <a class="out" href="/logout">Keluar</a></div></details>
@@ -248,6 +261,14 @@ document.addEventListener('click',function(e){var b=e.target.closest('[data-reve
 var t=b.parentNode.querySelector('.sec');if(!t)return;var on=t.getAttribute('data-on')==='1';
 t.textContent=on?t.getAttribute('data-mask'):t.getAttribute('data-full');t.setAttribute('data-on',on?'0':'1');
 b.textContent=on?'tampilkan':'sembunyikan';});
+// Tombol "Salin log": salin isi textarea tersembunyi. Panel dibuka lewat http (Tailscale), jadi
+// navigator.clipboard tidak tersedia; dipakai execCommand sebagai cadangan.
+document.addEventListener('click',function(e){var b=e.target.closest('[data-copy]');if(!b)return;
+var t=document.getElementById(b.getAttribute('data-copy'));if(!t)return;var ok=false;
+try{if(navigator.clipboard&&window.isSecureContext){navigator.clipboard.writeText(t.value);ok=true;}}catch(x){}
+if(!ok){try{t.style.position='fixed';t.style.left='0';t.style.opacity='0';t.focus();t.select();t.setSelectionRange(0,t.value.length);ok=document.execCommand('copy');t.style.left='-9999px';}catch(x){}}
+var old=b.getAttribute('data-l0')||b.textContent;b.setAttribute('data-l0',old);b.textContent=ok?'Tersalin ✓':'Gagal menyalin';
+setTimeout(function(){b.textContent=old;},1800);});
 </script></body></html>`;
 }
 

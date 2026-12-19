@@ -163,7 +163,7 @@ const UI = [
   { key: 'PM2_APPS', label: 'Proses yang boleh di-restart dari panel', type: 'text', def: 'wa-gateway', note: 'Ubah lewat SSH.' },
   { key: 'API_BASE_URL', label: 'Alamat wa-api untuk contoh di Integrasi', type: 'url', def: 'http://100.73.93.74:8093', note: 'Ubah lewat SSH.' },
   { key: 'BOT_NUMBER', label: 'Nomor gateway untuk petunjuk di Integrasi', type: 'text', def: '-', note: 'Ubah lewat SSH.' },
-  { key: 'GATEWAY_LABEL', label: 'Label gateway di sidebar', type: 'text', def: 'X200MA', note: 'Ubah lewat SSH.' },
+  { key: 'GATEWAY_LABEL', label: 'Keterangan tambahan di bawah nama panel', type: 'text', def: '', note: 'Kosongkan bila tidak perlu. Ubah lewat SSH.' },
   { key: 'DAY_UTC_OFFSET_HOURS', label: 'Zona waktu "hari ini" (menimpa .env gateway)', type: 'int', def: '', note: 'Kosong = ikut .env gateway. Ubah lewat SSH.' },
   { key: 'LOG_LEVEL', label: 'Tingkat log', type: 'text', def: 'info', note: 'Ubah lewat SSH.' }
 ];
