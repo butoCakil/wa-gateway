@@ -71,7 +71,7 @@ function createRouter({ config, publishers, sessionStore, sendSystemMessage, get
     // Catat tujuan pesan masuk untuk statistik per aplikasi di panel. Memakai direction
     // 'forward' (bukan 'inbound') supaya hitungan pesan masuk dan aturan "nomor pernah
     // mengirim pesan" tidak berubah. Gagal mencatat tidak boleh menghalangi penerusan.
-    try { logMessage({ direction: 'forward', phone: msg.from, app, status: 'forwarded' }); } catch (e) { log.warn({ err: e.message }, 'Gagal mencatat penerusan'); }
+    try { logMessage({ direction: 'forward', phone: msg.from, app, status: 'forwarded', account: config.accountId }); } catch (e) { log.warn({ err: e.message }, 'Gagal mencatat penerusan'); }
     markForwarded(msg.from, app);
     if (arm) armReply(msg.from, msg);
   }
@@ -254,7 +254,7 @@ function createRouter({ config, publishers, sessionStore, sendSystemMessage, get
     const msg = enrich(rawMsg);
 
     publishers.inboundRaw(msg);
-    logMessage({ direction: 'inbound', phone: msg.from, app: null, status: 'received' });
+    logMessage({ direction: 'inbound', phone: msg.from, app: null, status: 'received', account: config.accountId });
 
     if (!msg.phone_number) {
       log.warn(
