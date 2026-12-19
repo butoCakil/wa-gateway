@@ -104,7 +104,7 @@ const say = async (jid, text, phone) => { inb(jid, text, phone); await sleep(150
   await sleep(300);
   const clients = JSON.parse(fs.readFileSync(T + '/clients.json', 'utf8')).clients;
   const cl = clients.find((c) => c.id === 'toko-budi');
-  assert.ok(cl && cl.webhook_url === 'https://tokobudi.id/hook' && cl.payload_format === 'generic' && cl.enabled && cl.numbers[0] === '628123456789');
+  assert.ok(cl && cl.webhook_url === 'https://tokobudi.id/hook' && cl.payload_format === 'generic' && cl.origin === 'registrasi' && cl.enabled && cl.numbers[0] === '628123456789');
   const tokMsg = got(P).find((t) => t.includes('Token API'));
   const token = /\n([0-9a-f]{64})\n/.exec(tokMsg)[1];
   assert.strictEqual(require('crypto').createHash('sha256').update(token).digest('hex'), cl.token_hash, 'hash cocok token yang dikirim');

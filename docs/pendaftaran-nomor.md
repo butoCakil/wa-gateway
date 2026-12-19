@@ -39,7 +39,17 @@ Pemberitahuan: tertaut / logout (ke admin, nomor bot, admin aplikasi terkonfirma
 ## Keamanan
 
 - Webhook/route check dari pendaftaran wajib `https` dan hostnya harus menunjuk alamat publik (ditolak:
-  localhost, IP privat, 100.64.0.0/10 Tailscale, `*.local`, `*.ts.net`, dst.). Diperiksa saat mendaftar;
-  pemeriksaan ulang saat wa-api memanggil adalah bagian tahap 6.
+  localhost, IP privat, 100.64.0.0/10 Tailscale, `*.local`, `*.ts.net`, dst.). Diperiksa saat mendaftar,
+  dan diperiksa lagi SETIAP wa-api memanggil (klien bertanda `origin: "registrasi"` di clients.json): alamat
+  diperiksa di dalam koneksi itu sendiri sehingga DNS rebinding tidak lolos, dan redirect tidak diikuti.
+  Klien buatan panel (boleh http/Tailscale) tidak terkena aturan ini.
 - Hanya nomor admin yang bisa `SETUJU`/`TOLAK` lewat chat; tidak ada yang terjadi tanpa persetujuan.
 - Keputusan dari panel ditulis ke `registrations-keputusan.json` (panel tidak menulis DB gateway).
+
+## wa-api: nomor per akun
+
+Isi `ACCOUNTS_FILE=/home/ben/wa-gateway/accounts.json` di `.env` wa-api (lalu restart wa-api; `perbarui` melakukannya
+untuk kode, tetapi `.env` tidak disentuh). Klien yang app-nya (`api/<id>`) dipetakan ke nomor lain menerima nomor itu di
+payload webhook: `device` (format `fonnte_like`) dan `gateway_number` (format `generic`, field baru). Klien lain tetap
+memakai `BOT_DEVICE_NUMBER`. Pesan ke nomor yang sedang logout/nonaktif dijawab HTTP 422 `account_offline` dengan
+keterangan yang bisa ditindaklanjuti.
