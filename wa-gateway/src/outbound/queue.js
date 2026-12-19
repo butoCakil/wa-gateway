@@ -20,6 +20,8 @@ function createOutboundQueue({ config, publishers, limiter, log, mediaStore }) {
   const queue = [];
   let running = false;
   const MAX_ATTEMPTS = 5;
+  // Setiap baris log milik akun WA antrean ini.
+  const logOut = (o) => logMessage({ ...o, account: config.accountId });
 
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -122,7 +124,7 @@ function createOutboundQueue({ config, publishers, limiter, log, mediaStore }) {
       if (item.media) {
         content = buildMediaContent(item);
         if (!content) {
-          logMessage({
+          logOut({
             direction: 'outbound',
             phone: jid,
             app: item.app || 'gateway',
@@ -152,7 +154,7 @@ function createOutboundQueue({ config, publishers, limiter, log, mediaStore }) {
           queue.push(item);
           continue;
         }
-        logMessage({
+        logOut({
           direction: 'outbound',
           phone: jid,
           app: item.app || 'gateway',
@@ -185,7 +187,7 @@ function createOutboundQueue({ config, publishers, limiter, log, mediaStore }) {
 
       try {
         await sock.sendMessage(jid, content);
-        logMessage({
+        logOut({
           direction: 'outbound',
           phone: jid,
           app: item.app || 'gateway',
@@ -201,7 +203,7 @@ function createOutboundQueue({ config, publishers, limiter, log, mediaStore }) {
           // Hentikan status "mengetik" yang menggantung kalau pengiriman gagal.
           sock.sendPresenceUpdate('paused', jid).catch(() => {});
         }
-        logMessage({
+        logOut({
           direction: 'outbound',
           phone: jid,
           app: item.app || 'gateway',
