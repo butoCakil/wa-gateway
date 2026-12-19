@@ -113,6 +113,7 @@ function main() {
       fs.rmSync(path.join(config.authAccountsDir, accountId), { recursive: true, force: true });
     },
     reloadApps: () => config.reloadApps(envFilePath),
+    retryMs: Number(process.env.REG_RETRY_MS) || 60 * 1000,
     random: (n) => crypto.randomInt(n),
     now: () => Date.now()
   });

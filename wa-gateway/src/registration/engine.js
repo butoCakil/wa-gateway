@@ -48,6 +48,27 @@ function createRegistration(d) {
 
   // ---------- util kirim ----------
   const say = (jid, text, onDone) => d.send(jid, text, onDone);
+
+  // Setiap balasan memakan kuota harian nomor default (bersama aplikasi lain). Pengirim tak dikenal
+  // yang membanjiri pendaftaran tidak boleh menghabiskannya: dibatasi per pengirim (per hari) dan
+  // global (per jam). Lewat batas = pesan tetap dianggap pendaftaran tetapi TIDAK dibalas.
+  const spent = new Map(); // jid -> { start, count }
+  let globalSpent = { start: 0, count: 0 };
+  function budgetOk(jid) {
+    const now = d.now();
+    let e = spent.get(jid);
+    if (!e || now - e.start > 86400e3) { e = { start: now, count: 0 }; spent.set(jid, e); }
+    if (now - globalSpent.start > 3600e3) globalSpent = { start: now, count: 0 };
+    e.count += 1; globalSpent.count += 1;
+    if (e.count > cfg.maxRepliesPerSender || globalSpent.count > cfg.maxRepliesPerHour) {
+      if (e.count === cfg.maxRepliesPerSender + 1 || globalSpent.count === cfg.maxRepliesPerHour + 1) {
+        log.warn({ jid, kirim: e.count, global: globalSpent.count }, 'Balasan pendaftaran dibatasi (anti banjir)');
+      }
+      return false;
+    }
+    return true;
+  }
+  const sayReg = (jid, text) => { if (budgetOk(jid)) say(jid, text); };
   const sayNumber = (number, text, onDone) => d.send(d.resolveJid(number), text, onDone);
 
   function notifyBenny(text) {
@@ -60,8 +81,22 @@ function createRegistration(d) {
     for (const adm of acc.admins || []) if (adm.confirmed) sayNumber(adm.phone, text);
   }
 
+  /**
+   * Permintaan 'approved' yang akunnya sudah tidak ada (dihapus lewat panel/berkas) tidak boleh
+   * mengunci nomor dan ID itu selamanya.
+   */
+  function reapOrphans() {
+    for (const r of store.openRegs()) {
+      if (r.status === 'approved' && !registry.get(r.account_id)) {
+        store.patch(r.id, { status: 'cancelled', note: 'akun nomor ini sudah dihapus' });
+        log.info({ code: r.code, account: r.account_id }, 'Pendaftaran yatim dibatalkan (akun sudah tidak ada)');
+      }
+    }
+  }
+
   // ---------- validasi isian (dipakai wawancara dan suntingan panel) ----------
   function idTaken(id, selfRegId) {
+    reapOrphans();
     if (RESERVED_IDS.has(id) || id === cfg.defaultAccountId) return 'ID itu dicadangkan';
     if (registry.list().some((a) => a.id === id)) return 'ID itu sudah dipakai nomor lain';
     try {
@@ -73,6 +108,7 @@ function createRegistration(d) {
   }
 
   function phoneTaken(phone, selfRegId) {
+    reapOrphans();
     if (phone === d.defaultNumber()) return 'Itu nomor utama gateway';
     if (registry.list().some((a) => a.phone === phone)) return 'Nomor itu sudah terdaftar sebagai nomor gateway';
     const open = store.openByPhone(phone);
@@ -96,7 +132,7 @@ function createRegistration(d) {
       return t ? { ok: false, msg: t } : { ok: true, value: n };
     },
     async nama(text) {
-      const v = String(text || '').trim().replace(/\s+/g, ' ');
+      const v = String(text || '').replace(/[\u0000-\u001f\u007f]/g, ' ').trim().replace(/\s+/g, ' ');
       if (!v) return { ok: false, msg: 'Nama tidak boleh kosong.' };
       if (v.length > 60) return { ok: false, msg: 'Nama maksimal 60 karakter.' };
       return { ok: true, value: v };
@@ -200,18 +236,18 @@ function createRegistration(d) {
     const jid = msg.from;
     if (phone) {
       const t = phoneTaken(phone, null);
-      if (t) { say(jid, `Pendaftaran ditolak: ${t}.`); return; }
+      if (t) { sayReg(jid, `Pendaftaran ditolak: ${t}.`); return; }
     }
     if (store.countRecent(jid, 24) >= MAX_TRIES_PER_DAY) {
-      say(jid, 'Terlalu banyak percobaan pendaftaran hari ini. Coba lagi besok.');
+      sayReg(jid, 'Terlalu banyak percobaan pendaftaran hari ini. Coba lagi besok.');
       return;
     }
     if (store.countPending() >= cfg.maxPending) {
-      say(jid, 'Antrean pendaftaran sedang penuh. Silakan coba lagi nanti.');
+      sayReg(jid, 'Antrean pendaftaran sedang penuh. Silakan coba lagi nanti.');
       return;
     }
     const reg = store.create({ jid, phone, step: phone ? 'nama' : 'nomor', answers: {} });
-    say(jid,
+    sayReg(jid,
       'Pendaftaran nomor gateway dimulai. Saya akan menanyakan beberapa hal. ' +
       'Ketik BATAL kapan saja untuk membatalkan; tanpa jawaban 30 menit, pendaftaran dibatalkan sendiri.\n\n' +
       (phone ? `Nomor yang akan dipasang sebagai bot: ${phone} (nomor yang sedang chat ini).\n\n` : '') +
@@ -223,7 +259,7 @@ function createRegistration(d) {
     const up = norm(text);
     if (up === 'BATAL') {
       store.patch(reg.id, { status: 'cancelled', note: 'dibatalkan pendaftar' });
-      say(reg.jid, 'Pendaftaran dibatalkan.');
+      sayReg(reg.jid, 'Pendaftaran dibatalkan.');
       return;
     }
     const answers = { ...reg.answers };
@@ -232,10 +268,10 @@ function createRegistration(d) {
       if (up === 'YA') return submit(reg);
       if (up === 'ULANG') {
         store.patch(reg.id, { step: 'nama', answers: {} });
-        say(reg.jid, `Baik, kita ulang.\n\n${ask('nama', {})}`);
+        sayReg(reg.jid, `Baik, kita ulang.\n\n${ask('nama', {})}`);
         return;
       }
-      say(reg.jid, 'Balas YA untuk mengirim permintaan, ULANG untuk mengisi dari awal, atau BATAL untuk membatalkan.');
+      sayReg(reg.jid, 'Balas YA untuk mengirim permintaan, ULANG untuk mengisi dari awal, atau BATAL untuk membatalkan.');
       return;
     }
 
@@ -249,7 +285,7 @@ function createRegistration(d) {
     }
 
     const r = await validators[reg.step === 'nomor' ? 'phone' : reg.step](text, ctx);
-    if (!r.ok) { say(reg.jid, r.msg); return; }
+    if (!r.ok) { sayReg(reg.jid, r.msg); return; }
 
     let phone = reg.phone;
     if (reg.step === 'nomor') phone = r.value;
@@ -259,7 +295,7 @@ function createRegistration(d) {
     const step = reg.step === 'nomor' ? 'nama' : nextStep(reg.step, answers);
     store.patch(reg.id, { step, answers, phone });
     if (step === 'ringkas') {
-      say(reg.jid,
+      sayReg(reg.jid,
         `Ringkasan isian:\n${summary({ ...reg, phone, answers })}\n\n` +
         'Balas YA untuk mengirim permintaan ke admin, ULANG untuk mengisi dari awal, atau BATAL.');
     } else {
@@ -270,7 +306,7 @@ function createRegistration(d) {
           if (!idTaken(alt, reg.id)) { nctx.suggestId = alt; break; }
         }
       }
-      say(reg.jid, ask(step, nctx));
+      sayReg(reg.jid, ask(step, nctx));
     }
   }
 
@@ -278,7 +314,7 @@ function createRegistration(d) {
     const code = code4();
     store.patch(reg.id, { code, status: 'pending', step: 'menunggu' });
     reg = store.get(reg.id);
-    say(reg.jid,
+    sayReg(reg.jid,
       `Permintaan Anda sudah dikirim ke admin (kode ${code}). Anda akan dikabari di chat ini begitu disetujui, ` +
       'lalu menerima kode untuk menautkan nomor.');
     const link = cfg.panelUrl ? `\nPeriksa/ubah isian di panel: ${cfg.panelUrl.replace(/\/$/, '')}/registrations` : '';
@@ -309,8 +345,18 @@ function createRegistration(d) {
         registration: reg.code
       });
     });
-    store.patch(reg.id, { status: 'approved', account_id: a.id, decided_at: new Date().toISOString().replace('T', ' ').slice(0, 19), note: null });
-    d.applyAccounts();
+    try {
+      store.patch(reg.id, { status: 'approved', account_id: a.id, decided_at: new Date().toISOString().replace('T', ' ').slice(0, 19), note: null });
+      d.applyAccounts();
+    } catch (err) {
+      // Jangan tinggalkan akun setengah jadi: kembalikan, supaya SETUJU bisa diulang.
+      try {
+        files.updateAccounts(cfg.accountsFile, (data) => { data.accounts = data.accounts.filter((x) => !(x.id === a.id && x.registration === reg.code)); });
+        store.patch(reg.id, { status: 'pending' });
+        registry.reload();
+      } catch (e2) { log.error({ err: e2.message }, 'Pemulihan akun setelah gagal menyetujui juga gagal'); }
+      throw err;
+    }
     log.info({ code: reg.code, account: a.id, by }, 'Pendaftaran disetujui');
 
     say(reg.jid, `Pendaftaran ${reg.code} DISETUJUI. Sebentar, kode tautan sedang dibuat…`);
@@ -344,6 +390,25 @@ function createRegistration(d) {
     }
   }
 
+  /** Batalkan permintaan yang sudah disetujui tetapi nomornya belum tertaut: akun dihapus, nomor bebas didaftarkan lagi. */
+  function cancelApproved(reg, by) {
+    if (reg.status !== 'approved') return { ok: false, msg: `Permintaan ${reg.code} berstatus ${reg.status}; hanya yang menunggu tautan bisa dibatalkan.` };
+    const acc = registry.get(reg.account_id);
+    if (acc && acc.status !== 'linking' && acc.status !== 'logged_out') {
+      return { ok: false, msg: `Nomor ${reg.account_id} sudah berstatus ${acc.status}; nonaktifkan lewat panel (menu Nomor WA).` };
+    }
+    files.updateAccounts(cfg.accountsFile, (data) => {
+      const i = data.accounts.findIndex((a) => a.id === reg.account_id && (a.status === 'linking' || a.status === 'logged_out'));
+      if (i >= 0) data.accounts.splice(i, 1);
+    });
+    d.applyAccounts(); // menghentikan unitnya
+    d.wipeAuth(reg.account_id);
+    store.patch(reg.id, { status: 'cancelled', note: `dibatalkan admin (${by})` });
+    say(reg.jid, `Pendaftaran ${reg.code} dibatalkan admin sebelum nomor tertaut. Ketik DAFTAR NOMOR GATEWAY bila ingin mendaftar lagi.`);
+    log.info({ code: reg.code, by }, 'Pendaftaran disetujui dibatalkan sebelum tertaut');
+    return { ok: true };
+  }
+
   function reject(reg, by, reason) {
     if (reg.status !== 'pending') return { ok: false, msg: `Permintaan ${reg.code} sudah berstatus ${reg.status}.` };
     store.patch(reg.id, { status: 'rejected', decided_at: new Date().toISOString().replace('T', ' ').slice(0, 19), note: reason || null });
@@ -357,6 +422,13 @@ function createRegistration(d) {
     if (!dec || !dec.id || store.decisionSeen(dec.id)) return;
     store.decisionMark(dec.id);
     const reg = store.byCode(dec.code);
+    if (reg && reg.status === 'approved' && dec.action === 'batal') {
+      try { const r = cancelApproved(reg, 'panel'); if (!r.ok) store.patch(reg.id, { note: r.msg }); } catch (err) {
+        log.error({ err: err.message, code: dec.code }, 'Pembatalan dari panel gagal');
+        store.patch(reg.id, { note: `Gagal dibatalkan: ${err.message}` });
+      }
+      return;
+    }
     if (!reg || reg.status !== 'pending') return;
     try {
       if (dec.edits && Object.keys(dec.edits).length) {
@@ -380,13 +452,22 @@ function createRegistration(d) {
   // ---------- perintah dari admin, admin aplikasi, dan pemilik nomor ----------
   async function benny(msg, action, code) {
     const reg = store.byCode(code);
+    if (action === 'BATALKAN') {
+      const r = reg ? cancelApproved(reg, 'chat') : { ok: false, msg: `Tidak ada permintaan dengan kode ${code}.` };
+      say(msg.from, r.ok ? `Permintaan ${code} dibatalkan; akun nomornya dihapus.` : r.msg);
+      return;
+    }
     if (!reg || reg.status !== 'pending') {
       say(msg.from, `Tidak ada permintaan menunggu dengan kode ${code}.`);
       return;
     }
     if (action === 'SETUJU') {
-      const r = await approve(reg, 'chat');
-      say(msg.from, r.ok ? `Permintaan ${code} disetujui. Kode tautan dikirim ke pendaftar.` : `Gagal menyetujui ${code}: ${r.msg}`);
+      let r;
+      try { r = await approve(reg, 'chat'); } catch (err) {
+        r = { ok: false, msg: `kesalahan internal: ${err.message}` };
+        log.error({ err: err.message, code }, 'Persetujuan lewat chat gagal');
+      }
+      say(msg.from, r.ok ? `Permintaan ${code} disetujui. Kode tautan dikirim ke pendaftar.` : `Gagal menyetujui ${code}: ${r.msg} Permintaan tetap menunggu; Anda bisa mencoba lagi.`);
       if (!r.ok) store.patch(reg.id, { note: r.msg });
     } else {
       const r = reject(reg, 'chat');
@@ -448,10 +529,11 @@ function createRegistration(d) {
    */
   function handle(msg) {
     if (!cfg.enabled || !msg || !msg.text) return false;
+    msg = { ...msg, text: String(msg.text).slice(0, 500) };
     const up = norm(msg.text);
     const interview = store.interviewOf(msg.from);
     // Gerbang cepat: pesan biasa tidak perlu menyentuh identitas/DB sama sekali.
-    if (!interview && !/^(DAFTAR|SETUJU|TOLAK|ADMIN|STATUS|KODE) /.test(up)) return false;
+    if (!interview && !/^(DAFTAR|SETUJU|TOLAK|BATALKAN|ADMIN|STATUS|KODE) /.test(up)) return false;
     const phone = d.phoneOf(msg);
     const accOfSender = phone ? registry.list().find((a) => a.phone === phone) : null;
 
@@ -461,12 +543,12 @@ function createRegistration(d) {
       store.patch(interview.id, { status: 'expired', note: 'tanpa jawaban 30 menit' });
     } else if (interview) {
       job = interview.step && up === CMD_REGISTER
-        ? () => say(msg.from, 'Wawancara Anda masih berjalan. Lanjutkan menjawab, atau ketik BATAL.')
+        ? () => sayReg(msg.from, 'Wawancara Anda masih berjalan. Lanjutkan menjawab, atau ketik BATAL.')
         : () => interviewStep(interview, msg);
     } else if (up === CMD_REGISTER) {
       job = () => startInterview(msg, phone);
     } else {
-      const m = /^(SETUJU|TOLAK) ([A-Z0-9]{3,8})$/.exec(up);
+      const m = /^(SETUJU|TOLAK|BATALKAN) ([A-Z0-9]{3,8})$/.exec(up);
       if (m && phone && bennyPhone() && phone === bennyPhone()) job = () => benny(msg, m[1], m[2]);
       const a = /^ADMIN ([A-Z0-9]{3,8})$/.exec(up);
       if (!job && a && phone) {
@@ -483,7 +565,7 @@ function createRegistration(d) {
     const prev = chains.get(msg.from) || Promise.resolve();
     const next = prev.then(job).catch((err) => {
       log.error({ err: err.message, from: msg.from }, 'Pendaftaran: gagal memproses pesan');
-      try { say(msg.from, 'Maaf, terjadi gangguan saat memproses pesan Anda. Coba lagi sebentar.'); } catch { /* abaikan */ }
+      try { sayReg(msg.from, 'Maaf, terjadi gangguan saat memproses pesan Anda. Coba lagi sebentar.'); } catch { /* abaikan */ }
     });
     chains.set(msg.from, next);
     next.finally(() => { if (chains.get(msg.from) === next) chains.delete(msg.from); });
@@ -499,6 +581,11 @@ function createRegistration(d) {
     if (admins) notifyAdmins(acc, text);
   }
 
+  /**
+   * Selesaikan tautan: klien + token, app webhook, akun aktif, token ke mitra. Boleh diulang —
+   * tiap langkah idempoten, jadi kegagalan di tengah (berkas tak bisa ditulis, dll.) tidak membuat
+   * pendaftaran macet; dicoba lagi otomatis dan Benny diberi tahu.
+   */
   async function completeLinking(reg, acc) {
     const a = reg.answers;
     const token = files.newToken();
@@ -515,7 +602,7 @@ function createRegistration(d) {
       origin: 'registrasi',
       created_at: new Date().toISOString()
     };
-    files.addClient(cfg.clientsFile, client);
+    files.upsertClient(cfg.clientsFile, client);
     if (client.webhook_url && cfg.envFile) {
       files.addRegisteredApp(cfg.envFile, `api/${a.id}`, a.nama);
       d.reloadApps();
@@ -524,8 +611,9 @@ function createRegistration(d) {
       const x = data.accounts.find((y) => y.id === acc.id);
       if (x) x.status = 'active';
     });
-    store.patch(reg.id, { status: 'active' });
+    store.patch(reg.id, { status: 'active', note: null });
     registry.reload();
+    retries.delete(reg.id);
 
     const base = (cfg.apiUrl || '').replace(/\/$/, '');
     say(reg.jid,
@@ -538,10 +626,41 @@ function createRegistration(d) {
       `curl -X POST ${base || '<alamat-api>'}/send -H "Authorization: Bearer <token>" -H "Content-Type: application/json" ` +
       '-d \'{"target":"08123456789","message":"Halo"}\'\n\n' +
       'Catatan: nomor tujuan harus pernah mengirim pesan ke nomor bot Anda sedikitnya sekali. ' +
-      'Ketik STATUS NOMOR GATEWAY ke nomor gateway untuk melihat status kapan saja.');
+      'Ketik STATUS NOMOR GATEWAY ke nomor gateway untuk melihat status kapan saja.',
+      (st) => {
+        if (st !== 'sent') {
+          notifyBenny(`Token API untuk "${a.nama}" (${a.id}) GAGAL terkirim ke mitra (${String(st).replace('failed:', '')}). ` +
+            'Buat token baru di panel (menu Integrasi → Token baru) dan sampaikan langsung.');
+        }
+      });
     notifyAll(registry.get(acc.id) || acc,
       `Nomor "${a.nama}" (${reg.phone}) berhasil tertaut ke gateway.`, { owner: false });
     log.info({ account: acc.id }, 'Nomor mitra tertaut; klien dibuat');
+  }
+
+  const retries = new Map(); // id pendaftaran -> jumlah percobaan ulang penyelesaian tautan
+  async function finishLinking(reg, acc) {
+    try {
+      await completeLinking(reg, acc);
+    } catch (err) {
+      const n = (retries.get(reg.id) || 0) + 1;
+      retries.set(reg.id, n);
+      log.error({ err: err.message, account: acc.id, percobaan: n }, 'Gagal menyelesaikan tautan nomor mitra');
+      if (n === 1) {
+        notifyBenny(`Nomor "${acc.label}" sudah tertaut, tetapi pembuatan klien/token gagal: ${err.message}. ` +
+          'Gateway mencoba lagi otomatis; periksa .env/clients.json bila berulang.');
+      }
+      if (n < 5) {
+        const t = setTimeout(() => {
+          const cur = store.get(reg.id);
+          const ac = registry.get(acc.id);
+          if (cur && cur.status === 'approved' && ac) finishLinking(cur, ac);
+        }, d.retryMs);
+        if (t.unref) t.unref();
+      } else {
+        notifyBenny(`Penyelesaian tautan "${acc.label}" gagal 5 kali. Perbaiki penyebabnya, lalu putuskan/tautkan ulang nomornya (atau batalkan lewat BATALKAN ${reg.code}).`);
+      }
+    }
   }
 
   /** Dipanggil index.js setiap status koneksi akun NON-default berubah. */
@@ -554,7 +673,7 @@ function createRegistration(d) {
       if (status === 'online') {
         if (t) { clearTimeout(t); downTimers.delete(accountId); }
         const reg = store.byAccount(accountId);
-        if (reg && reg.status === 'approved') { await completeLinking(reg, acc); return; }
+        if (reg && reg.status === 'approved') { await finishLinking(reg, acc); return; }
         if (acc.status === 'linking') {
           files.updateAccounts(cfg.accountsFile, (data) => {
             const x = data.accounts.find((y) => y.id === accountId);

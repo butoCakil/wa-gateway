@@ -54,7 +54,12 @@ const NAMA_INTERNAL = /(^|\.)(localhost|local|internal|lan|home|home\.arpa|intra
  * @returns {Promise<{ok:true, url:string} | {ok:false, msg:string}>}
  */
 async function checkPublicHttpsUrl(raw, opts = {}) {
-  const lookup = opts.lookup || ((h) => dns.lookup(h, { all: true }));
+  const rawLookup = opts.lookup || ((h) => dns.lookup(h, { all: true }));
+  // DNS yang menggantung tidak boleh menahan wawancara (satu pendaftar menunggu tanpa akhir).
+  const lookup = (h) => Promise.race([
+    rawLookup(h),
+    new Promise((_, rej) => { const t = setTimeout(() => rej(new Error('dns timeout')), opts.timeoutMs || 5000); if (t.unref) t.unref(); })
+  ]);
   const text = String(raw || '').trim();
   if (!text || text.length > 300) return { ok: false, msg: 'URL kosong atau terlalu panjang' };
   let u;

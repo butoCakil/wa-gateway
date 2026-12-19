@@ -1100,7 +1100,8 @@ function registrationsPage({ regs, flash, enabled, gatewayLabel }) {
   const list = (a) => (Array.isArray(a) ? a.join(', ') : '');
   const pending = regs.filter((r) => r.status === 'pending');
   const berjalan = regs.filter((r) => r.status === 'interview');
-  const riwayat = regs.filter((r) => !['pending', 'interview'].includes(r.status));
+  const menungguTautan = regs.filter((r) => r.status === 'approved');
+  const riwayat = regs.filter((r) => !['pending', 'interview', 'approved'].includes(r.status));
 
   const field = (name, label, value, ph) => `<div style="margin-bottom:8px">
       <label class="faint" style="font-size:12px;display:block;margin-bottom:2px">${label}</label>
@@ -1149,6 +1150,18 @@ function registrationsPage({ regs, flash, enabled, gatewayLabel }) {
 
     <h2>Menunggu persetujuan (${pending.length})</h2>
     ${cards || '<div class="empty">Tidak ada permintaan yang menunggu.</div>'}
+
+    ${menungguTautan.length ? `<h2>Menunggu nomor tertaut (${menungguTautan.length})</h2>
+      <p class="sub">Sudah disetujui; menunggu pemilik nomor memasukkan kode tautan. Bila tidak jadi, batalkan supaya nomor dan ID-nya bisa didaftarkan lagi.</p>
+      ${menungguTautan.map((r) => `<div class="card row" style="gap:10px;margin-bottom:8px;justify-content:space-between">
+        <div><b>${esc(r.answers.nama || '—')}</b> <span class="tag dim">${esc(r.code)}</span><br>
+          <span class="faint">${esc(r.phone || '')} · akun ${esc(r.account_id || '')} · ${t(r.updated_at)}</span>
+          ${r.note ? `<br><span style="color:var(--bad)">${esc(r.note)}</span>` : ''}</div>
+        <form method="post" action="/registrations/decide" style="margin:0">
+          <input type="hidden" name="code" value="${esc(r.code)}">
+          <button class="btn warn" type="submit" name="action" value="batal"
+            onclick="return confirm('Batalkan pendaftaran ini sebelum tertaut?\\n\\nAkun nomornya dihapus dan pendaftar diberi tahu.')">Batalkan</button>
+        </form></div>`).join('')}` : ''}
 
     ${berjalan.length ? `<h2>Sedang diwawancara (${berjalan.length})</h2>${tabel(berjalan, [
       ['Nomor', (r) => esc(r.phone || '—')], ['Langkah', (r) => esc(r.step)], ['Terakhir', (r) => t(r.updated_at)]

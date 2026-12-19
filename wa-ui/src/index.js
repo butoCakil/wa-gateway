@@ -374,7 +374,7 @@ const server = http.createServer(async (req, res) => {
       const form = parseForm(await readBody(req));
       const code = String(form.code || '').trim().toUpperCase();
       const action = String(form.action || '');
-      if (!/^[A-Z0-9]{3,8}$/.test(code) || !['edit', 'setuju', 'tolak'].includes(action)) {
+      if (!/^[A-Z0-9]{3,8}$/.test(code) || !['edit', 'setuju', 'tolak', 'batal'].includes(action)) {
         flash = { ok: false, msg: 'Permintaan tidak valid' };
         return redirect('/registrations');
       }
