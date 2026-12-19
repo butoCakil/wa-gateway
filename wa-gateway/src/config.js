@@ -158,7 +158,10 @@ module.exports = {
     apiUrl: process.env.PUBLIC_API_URL || '',       // alamat wa-api untuk mitra (mis. https://waapi.simbiot.id)
     maxPending: intEnv('REG_MAX_PENDING', 10),
     interviewMinutes: intEnv('REG_INTERVIEW_MINUTES', 30),
-    downNoticeMinutes: intEnv('REG_DOWN_NOTICE_MINUTES', 10)
+    downNoticeMinutes: intEnv('REG_DOWN_NOTICE_MINUTES', 10),
+    // Anti banjir: balasan wawancara per pengirim/hari dan total/jam (memakan kuota harian nomor default).
+    maxRepliesPerSender: intEnv('REG_MAX_REPLIES_PER_SENDER', 60),
+    maxRepliesPerHour: intEnv('REG_MAX_REPLIES_PER_HOUR', 300)
   },
   // Folder media bersama dengan wa-api (inbound/ dan outbound/ di dalamnya).
   mediaDir: process.env.MEDIA_DIR || '/home/ben/wa-media',

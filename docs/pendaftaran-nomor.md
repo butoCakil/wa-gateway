@@ -53,3 +53,19 @@ untuk kode, tetapi `.env` tidak disentuh). Klien yang app-nya (`api/<id>`) dipet
 payload webhook: `device` (format `fonnte_like`) dan `gateway_number` (format `generic`, field baru). Klien lain tetap
 memakai `BOT_DEVICE_NUMBER`. Pesan ke nomor yang sedang logout/nonaktif dijawab HTTP 422 `account_offline` dengan
 keterangan yang bisa ditindaklanjuti.
+
+## Salah langkah dan penyalahgunaan (diuji di `test/pendaftaran-salah.js`)
+
+- **Banjir pesan** dari pengirim tak dikenal: balasan dibatasi 60/hari per pengirim dan 300/jam total
+  (`REG_MAX_REPLIES_PER_SENDER`, `REG_MAX_REPLIES_PER_HOUR`), supaya kuota harian nomor default tidak habis.
+  Lewat batas, pesan tetap dianggap pendaftaran tetapi tidak dibalas.
+- **Berkas rusak** (`accounts.json` / `clients.json`): tidak pernah ditimpa. Persetujuan gagal dengan pesan jelas
+  dan permintaan tetap menunggu; bisa diulang setelah berkas diperbaiki.
+- **Tautan terhenti di tengah jalan** (berkas/.env tak bisa ditulis): penyelesaian diulang otomatis (maks 5 kali,
+  tiap menit), idempoten (klien tidak ganda, klien buatan Benny tidak pernah tertimpa), admin diberi tahu.
+  Token yang gagal terkirim diberitahukan ke admin; buat token baru di panel (Integrasi → Token baru).
+- **Akun dihapus manual** saat menunggu tautan: permintaannya dianggap batal, nomor/ID bebas lagi.
+- **Salah setuju / berubah pikiran** sebelum tertaut: `BATALKAN <kode>` lewat chat, atau tombol Batalkan di panel
+  (bagian "Menunggu nomor tertaut"). Akun dan sesinya dihapus, pendaftar diberi tahu. Nomor yang sudah AKTIF
+  hanya bisa dinonaktifkan lewat panel (menu Nomor WA).
+- `SETUJU`/`TOLAK` ganda, kode ngawur, atau dari nomor lain: tidak berbuat apa-apa (nomor lain tidak dibalas).

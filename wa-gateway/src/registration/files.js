@@ -52,6 +52,21 @@ function addClient(file, client) {
   writeAtomic(file, JSON.stringify({ clients: list }, null, 2));
 }
 
+/**
+ * Buat klien, atau — bila klien itu SUDAH ada dan berasal dari pendaftaran (origin = "registrasi") —
+ * ganti token-nya. Membuat penyelesaian tautan aman diulang bila sebelumnya terhenti di tengah jalan
+ * (mis. .env tak bisa ditulis): tidak macet "klien sudah ada", dan klien buatan Benny tak pernah tertimpa.
+ */
+function upsertClient(file, client) {
+  const list = readClients(file);
+  const i = list.findIndex((c) => c.id === client.id);
+  if (i >= 0 && list[i].origin !== 'registrasi') throw new Error(`Klien "${client.id}" sudah ada (bukan dari pendaftaran)`);
+  if (fs.existsSync(file)) fs.copyFileSync(file, `${file}.bak-${stamp()}`);
+  if (i >= 0) list[i] = { ...list[i], token_hash: client.token_hash, token_prefix: client.token_prefix, webhook_token: client.webhook_token };
+  else list.push(client);
+  writeAtomic(file, JSON.stringify({ clients: list }, null, 2));
+}
+
 // ---------- accounts.json ----------
 function readAccountsRaw(file) {
   try {
@@ -123,5 +138,5 @@ function readDecisions(file) {
 
 module.exports = {
   hashToken, newToken, tokenPrefix, normalisasiNomor,
-  readClients, addClient, readAccountsRaw, updateAccounts, addRegisteredApp, readDecisions
+  readClients, addClient, upsertClient, readAccountsRaw, updateAccounts, addRegisteredApp, readDecisions
 };
