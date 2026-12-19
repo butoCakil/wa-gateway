@@ -234,6 +234,7 @@ function layout({ title, active, body, gatewayLabel }) {
     ['/messages', 'Lalu lintas pesan'],
     ['/contacts', 'Kontak'],
     ['/numbers', 'Nomor WA'],
+    ['/registrations', 'Pendaftaran'],
     ['/pairing', 'Pemindaian QR'],
     ['/apps', 'Aplikasi'],
     ['/integrations', 'Integrasi'],

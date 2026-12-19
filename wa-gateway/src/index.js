@@ -9,6 +9,13 @@ const { createPublishers } = require('./mqtt/publishers');
 const { createMediaStore } = require('./media/store');
 const { createAccountUnit } = require('./account');
 const { createAccountRegistry, digits } = require('./accounts');
+const crypto = require('crypto');
+const { getDb } = require('./db/connection');
+const { rememberIdentity, lookupPhone } = require('./db/identityMap');
+const regFiles = require('./registration/files');
+const { createRegistrationStore } = require('./registration/store');
+const { createRegistration } = require('./registration/engine');
+const { checkPublicHttpsUrl } = require('./registration/urlGuard');
 
 const log = pino({
   level: process.env.LOG_LEVEL || 'info',
@@ -50,6 +57,66 @@ function main() {
     return false;
   }
 
+  // Pendaftaran nomor mitra lewat chat. Dibuat sebelum unit supaya pesan masuk
+  // di nomor default bisa diperiksa lebih dulu (preRoute). Semua yang butuh
+  // unit diakses lewat closure karena unit dibuat sesudahnya.
+  const envFilePath = path.resolve('.env');
+  const regCfg = { ...config.registration, accountsFile: config.accountsFile, defaultAccountId: config.accountId, envFile: envFilePath };
+  const defaultUnit = () => units.get(config.accountId);
+
+  function usageToday(accountId) {
+    const off = config.dayUtcOffsetHours * 3600e3;
+    const start = Math.floor((Date.now() + off) / 86400e3) * 86400e3 - off;
+    const since = new Date(start).toISOString().replace('T', ' ').slice(0, 19);
+    const r = getDb().prepare(
+      `SELECT SUM(direction='outbound' AND status='sent') terkirim,
+              SUM(direction='outbound' AND status LIKE 'failed%') gagal,
+              SUM(direction='inbound') masuk
+         FROM message_log WHERE account_id = ? AND created_at >= ?`
+    ).get(accountId, since);
+    return { terkirim: r.terkirim || 0, gagal: r.gagal || 0, masuk: r.masuk || 0 };
+  }
+
+  const registration = createRegistration({
+    store: createRegistrationStore(),
+    files: regFiles,
+    registry,
+    cfg: regCfg,
+    log: log.child({ modul: 'pendaftaran' }),
+    send: (to, text, onDone) => defaultUnit().sendSystem(to, text, onDone),
+    resolveJid: (to) => defaultUnit().resolveJid(to),
+    phoneOf: (msg) => {
+      let phone = msg.phone_number || null;
+      if (phone) rememberIdentity(msg.from, phone, msg.push_name);
+      else {
+        phone = lookupPhone(msg.from);
+        if (msg.push_name) rememberIdentity(msg.from, null, msg.push_name);
+      }
+      return phone ? regFiles.normalisasiNomor(phone) : null;
+    },
+    defaultNumber: () => {
+      const id = ownIds.get(config.accountId);
+      return id && id.jid ? digits(id.jid.split('@')[0]) : null;
+    },
+    urlCheck: (u) => checkPublicHttpsUrl(u),
+    appExists: (name) => config.apps.includes(name),
+    statusOf: (id) => statusOf.get(id),
+    usageToday,
+    applyAccounts: () => { registry.reload(); syncUnits(); },
+    requestPairing: async (accountId, phone) => {
+      const unit = units.get(accountId);
+      if (!unit) throw new Error('unit_belum_berjalan');
+      return unit.requestPairingCode(phone);
+    },
+    wipeAuth: (accountId) => {
+      if (!/^[a-z0-9][a-z0-9_-]{1,31}$/.test(accountId) || accountId === config.accountId) return;
+      fs.rmSync(path.join(config.authAccountsDir, accountId), { recursive: true, force: true });
+    },
+    reloadApps: () => config.reloadApps(envFilePath),
+    random: (n) => crypto.randomInt(n),
+    now: () => Date.now()
+  });
+
   function makeUnit(accountId, authDir, { isDefault }) {
     const ulog = isDefault ? log : log.child({ account: accountId });
     const unit = createAccountUnit({
@@ -63,10 +130,12 @@ function main() {
       isOwnNumber,
       onIdentity: (id) => ownIds.set(accountId, id),
       failWhenLoggedOut: !isDefault,
+      preRoute: isDefault ? (msg) => registration.handle(msg) : null,
       onStatus: (status, extra) => {
         statusOf.set(accountId, { status, extra });
         if (isDefault) publishers.status(status, extra);
         publishers.accountStatus(accountId, status, extra);
+        if (!isDefault) registration.onAccountStatus(accountId, status, extra);
       },
       onQr: (qr) => {
         if (isDefault) publishers.qr(qr);
@@ -150,6 +219,23 @@ function main() {
     if (cur.mtimeMs === prev.mtimeMs) return;
     if (config.reloadApps(envFile)) log.info({ apps: config.apps }, 'Daftar app dimuat ulang dari .env');
   });
+
+  // 8. Pendaftaran nomor mitra: keputusan dari panel + pembersihan wawancara menggantung.
+  if (config.registration.enabled) {
+    log.info({ admin: registry.admin().phone ? 'diatur' : 'BELUM diatur', clientsFile: config.registration.clientsFile || 'BELUM diatur' },
+      'Pendaftaran nomor lewat chat AKTIF');
+    let decisionBusy = Promise.resolve();
+    const runDecisions = () => {
+      decisionBusy = decisionBusy.then(async () => {
+        for (const dec of regFiles.readDecisions(config.registration.decisionsFile)) await registration.applyDecision(dec);
+      }).catch((err) => log.error({ err: err.message }, 'Keputusan pendaftaran dari panel gagal diproses'));
+    };
+    fs.watchFile(config.registration.decisionsFile, { interval: 2000 }, (cur, prev) => {
+      if (cur.mtimeMs !== prev.mtimeMs) runDecisions();
+    });
+    runDecisions();
+    setInterval(() => registration.sweep(), 60 * 1000).unref();
+  }
 
   process.on('SIGINT', async () => {
     log.info('Shutdown...');

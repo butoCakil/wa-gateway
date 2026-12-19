@@ -65,10 +65,25 @@ function readAccountsFile(file, log) {
       phone: digits(a.phone) || null,
       label: typeof a.label === 'string' ? a.label.slice(0, 60) : a.id,
       status: typeof a.status === 'string' ? a.status : 'pending',
-      apps: Array.isArray(a.apps) ? a.apps.map((x) => String(x).trim()).filter(Boolean) : []
+      apps: Array.isArray(a.apps) ? a.apps.map((x) => String(x).trim()).filter(Boolean) : [],
+      // Admin aplikasi mitra (maks 2): hanya yang sudah konfirmasi dikirimi pemberitahuan.
+      admins: Array.isArray(a.admins)
+        ? a.admins.filter((x) => x && digits(x.phone)).slice(0, 2)
+            .map((x) => ({ phone: digits(x.phone), confirmed: x.confirmed === true }))
+        : []
     });
   }
   return out;
+}
+
+/** Pengaturan pemberitahuan ke nomor Benny: { enabled, phone } (phone digit saja, '' bila kosong). */
+function readAdmin(file) {
+  try {
+    const a = (JSON.parse(fs.readFileSync(file, 'utf8')) || {}).admin || {};
+    return { enabled: a.enabled === true, phone: digits(a.phone) };
+  } catch {
+    return { enabled: false, phone: '' };
+  }
 }
 
 /**
@@ -79,6 +94,7 @@ function readAccountsFile(file, log) {
  */
 function createAccountRegistry({ file, defaultAccountId, log }) {
   let accounts = readAccountsFile(file, log) || [];
+  let admin = readAdmin(file);
 
   function warnAppConflicts() {
     const owner = new Map();
@@ -131,6 +147,7 @@ function createAccountRegistry({ file, defaultAccountId, log }) {
       const next = readAccountsFile(file, log);
       if (next === null) return;
       accounts = next;
+      admin = readAdmin(file);
       warnAppConflicts();
       log.info({ file, jumlah: accounts.length }, 'accounts.json dimuat ulang');
       try {
@@ -141,7 +158,21 @@ function createAccountRegistry({ file, defaultAccountId, log }) {
     });
   }
 
-  return { accountOfApp, accountForOutbound, get, runnable, phones, watch, list: () => accounts.slice() };
+  /** Muat ulang sekarang (setelah gateway sendiri menulis accounts.json). */
+  function reload() {
+    const next = readAccountsFile(file, log);
+    if (next === null) return false;
+    accounts = next;
+    admin = readAdmin(file);
+    warnAppConflicts();
+    return true;
+  }
+
+  return {
+    accountOfApp, accountForOutbound, get, runnable, phones, watch, reload,
+    admin: () => ({ ...admin }),
+    list: () => accounts.slice()
+  };
 }
 
-module.exports = { createAccountRegistry, readAccountsFile, digits };
+module.exports = { createAccountRegistry, readAccountsFile, readAdmin, digits };

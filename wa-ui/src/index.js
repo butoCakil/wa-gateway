@@ -29,6 +29,7 @@ const registry = require('./registry');
 const confmodel = require('./confmodel');
 const { createNotes } = require('./notes');
 const akunfile = require('./accountsfile');
+const regfile = require('./regfile');
 const { loginPage, esc } = require('./view');
 
 const log = pino({
@@ -76,6 +77,8 @@ const CFG = {
     path.resolve(gwDir, ops.readEnvValue(CFG.gatewayEnv, 'ACCOUNTS_FILE') || 'accounts.json');
   CFG.authAccountsDir = path.resolve(gwDir, ops.readEnvValue(CFG.gatewayEnv, 'AUTH_ACCOUNTS_DIR') || 'auth_akun');
   CFG.defaultAccountId = ops.readEnvValue(CFG.gatewayEnv, 'ACCOUNT_ID') || 'default';
+  CFG.regDecisionsFile = (process.env.REG_DECISIONS_FILE || '').trim() ||
+    path.resolve(gwDir, ops.readEnvValue(CFG.gatewayEnv, 'REG_DECISIONS_FILE') || 'registrations-keputusan.json');
 }
 
 // Zona waktu "hari ini": satu sumber kebenaran = .env gateway (kecuali ditimpa di .env panel).
@@ -356,6 +359,37 @@ const server = http.createServer(async (req, res) => {
         admin: d.admin, appLabel: appLabelFn(), authDir: CFG.authAccountsDir,
         defaultAccountId: CFG.defaultAccountId, flash: f, gatewayLabel
       }));
+    }
+
+    if (p === '/registrations' && req.method === 'GET') {
+      const f = flash; flash = null;
+      return html(pages.registrationsPage({
+        regs: db.registrations(), flash: f, gatewayLabel,
+        enabled: ops.readEnvValue(CFG.gatewayEnv, 'REGISTRATION_ENABLED') === '1'
+      }));
+    }
+
+    // Keputusan atas pendaftaran: panel hanya mencatatnya; gateway yang menjalankan.
+    if (p === '/registrations/decide' && req.method === 'POST') {
+      const form = parseForm(await readBody(req));
+      const code = String(form.code || '').trim().toUpperCase();
+      const action = String(form.action || '');
+      if (!/^[A-Z0-9]{3,8}$/.test(code) || !['edit', 'setuju', 'tolak'].includes(action)) {
+        flash = { ok: false, msg: 'Permintaan tidak valid' };
+        return redirect('/registrations');
+      }
+      const edits = {};
+      for (const k of ['phone', 'nama', 'id', 'webhook_url', 'route_check_url', 'numbers', 'admins']) {
+        if (form[k] != null) edits[k] = String(form[k]).trim();
+      }
+      const r = regfile.tambah(CFG.regDecisionsFile, {
+        code, action, edits, ...(action === 'tolak' && form.reason ? { reason: String(form.reason).trim().slice(0, 200) } : {})
+      });
+      flash = r.ok
+        ? { ok: true, msg: `Keputusan "${action}" untuk ${code} dicatat. Gateway menjalankannya dalam beberapa detik — muat ulang halaman untuk melihat hasilnya.` }
+        : { ok: false, msg: `Gagal mencatat keputusan: ${r.msg}` };
+      log.warn({ code, action, ok: r.ok }, 'Keputusan pendaftaran dari panel');
+      return redirect('/registrations');
     }
 
     if (p === '/numbers/admin' && req.method === 'POST') {

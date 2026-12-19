@@ -30,11 +30,13 @@ const { logMessage } = require('./db/messageLog');
  * @param {(msg:object) => boolean} [p.isOwnNumber] - pesan dari nomor gateway sendiri?
  * @param {(id:{jid:string|null, lid:string|null}) => void} [p.onIdentity] - identitas soket saat tersambung
  * @param {boolean} [p.failWhenLoggedOut] - logout => pesan gagal `account_offline` (akun mitra)
+ * @param {(msg:object) => boolean} [p.preRoute] - dipanggil sebelum filter nomor sendiri & routing;
+ *        true = pesan sudah ditangani (mis. perintah pendaftaran nomor), tidak di-route lagi
  */
 function createAccountUnit({
   config: sharedConfig, accountId, authDir, publishers, mediaStore, log: baseLog,
   onStatus, onQr, ownsApp = () => true, isOwnNumber = () => false, onIdentity = () => {},
-  failWhenLoggedOut = false
+  failWhenLoggedOut = false, preRoute = null
 }) {
   // Salinan config dengan identitas akun ini. Fungsi di config (appLabel,
   // isHiddenFromMenu, matchRoutePattern) tidak memakai `this`, jadi aman disalin.
@@ -177,6 +179,12 @@ function createAccountUnit({
       onSocketDown: () => outbound.clearSocket(),
       mediaStore,
       onMessage: (msg) => {
+        if (preRoute && preRoute(msg)) {
+          // Dicatat sebagai pesan masuk: aturan no_inbound_history mengandalkan riwayat ini
+          // (pendaftar/admin harus bisa dibalas gateway).
+          logMessage({ direction: 'inbound', phone: msg.from, app: null, status: 'registration', account: accountId });
+          return;
+        }
         // Pesan dari nomor gateway lain (akun sendiri) diabaikan supaya tidak berputar.
         if (isOwnNumber(msg)) {
           log.debug({ from: msg.from }, 'Pesan dari nomor gateway sendiri — diabaikan');
@@ -204,7 +212,15 @@ function createAccountUnit({
     stop,
     handleOutbound,
     handleRouteReply,
-    getState: () => state
+    getState: () => state,
+    /** Kode tautan untuk menautkan nomor akun ini (lihat connection.js). */
+    requestPairingCode: (phone) => {
+      if (!baileys) return Promise.reject(new Error('unit_stopped'));
+      return baileys.requestPairingCode(phone);
+    },
+    /** Kirim pesan sistem lewat antrean akun ini (onDone dipanggil dengan 'sent' | 'failed:<alasan>'). */
+    sendSystem: (to, text, onDone) => outbound.enqueue({ to, text, system: true, onDone }),
+    resolveJid: (to) => outbound.resolveJid(to)
   };
 }
 
