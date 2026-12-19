@@ -48,6 +48,11 @@ function migrate(db, accountId) {
   }
   db.exec('CREATE INDEX IF NOT EXISTS idx_message_log_account ON message_log(account_id, direction, created_at)');
 
+  // Des 2026 — perbaikan: gateway mencatat pesan yang diteruskan ke app sebagai
+  // direction='forward' (statistik per app di panel), tetapi CHECK lama hanya
+  // mengizinkan inbound/outbound sehingga catatan itu selalu ditolak.
+  allowForwardDirection(db);
+
   // sessions & rate_limits: kunci utama menjadi (account_id, phone_number),
   // supaya satu pengguna bisa punya sesi terpisah di tiap nomor gateway.
   // SQLite tidak bisa mengubah kunci utama, jadi tabel dibangun ulang.
@@ -68,6 +73,24 @@ function migrate(db, accountId) {
       window_started_at DATETIME,
       PRIMARY KEY (account_id, phone_number)
     )`, 'phone_number, message_count_window, window_started_at');
+}
+
+/** Bangun ulang message_log bila CHECK direction belum mengizinkan 'forward'. Satu transaksi. */
+function allowForwardDirection(db) {
+  const row = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='message_log'").get();
+  if (!row || !/CHECK\s*\(\s*direction/i.test(row.sql) || /'forward'/.test(row.sql)) return;
+  const cols = db.prepare('PRAGMA table_info(message_log)').all().map((c) => c.name).join(', ');
+  const sqlBaru = row.sql
+    .replace(/^CREATE TABLE\s+("?message_log"?)/i, 'CREATE TABLE message_log_baru')
+    .replace(/CHECK\s*\(\s*direction\s+IN\s*\([^)]*\)\s*\)/i, "CHECK(direction IN ('inbound','outbound','forward'))");
+  const indexes = db.prepare("SELECT sql FROM sqlite_master WHERE type='index' AND tbl_name='message_log' AND sql IS NOT NULL").all();
+  db.transaction(() => {
+    db.exec(sqlBaru);
+    db.exec(`INSERT INTO message_log_baru (${cols}) SELECT ${cols} FROM message_log`);
+    db.exec('DROP TABLE message_log');
+    db.exec('ALTER TABLE message_log_baru RENAME TO message_log');
+    for (const ix of indexes) db.exec(ix.sql);
+  })();
 }
 
 /** Bangun ulang `table` dengan kolom account_id bila belum ada. Satu transaksi. */

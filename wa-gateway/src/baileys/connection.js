@@ -18,6 +18,7 @@ function startBaileys({ config, log, onStatus, onSocketReady, onSocketDown, onMe
   let reconnectDelay = 5000;
   const MAX_RECONNECT_DELAY = 60000;
   let stopped = false;
+  let current = null; // soket aktif, untuk ditutup saat stop()
 
   async function connect() {
     if (stopped) return;
@@ -26,6 +27,7 @@ function startBaileys({ config, log, onStatus, onSocketReady, onSocketDown, onMe
     const { version } = await fetchLatestBaileysVersion();
     log.info({ waVersion: version.join('.') }, 'Memulai koneksi WhatsApp');
 
+    if (stopped) return;
     const sock = makeWASocket({
       version,
       keepAliveIntervalMs: Number(process.env.WA_KEEPALIVE_MS) || 30_000,
@@ -35,6 +37,7 @@ function startBaileys({ config, log, onStatus, onSocketReady, onSocketDown, onMe
       syncFullHistory: false
     });
 
+    current = sock;
     sock.ev.on('creds.update', saveCreds);
 
     sock.ev.on('connection.update', (update) => {
@@ -57,6 +60,7 @@ function startBaileys({ config, log, onStatus, onSocketReady, onSocketDown, onMe
 
       if (connection === 'close') {
         onSocketDown();
+        if (stopped) return; // dihentikan sengaja (akun dinonaktifkan/dihapus)
         const statusCode =
           lastDisconnect && lastDisconnect.error && lastDisconnect.error.output
             ? lastDisconnect.error.output.statusCode
@@ -65,7 +69,7 @@ function startBaileys({ config, log, onStatus, onSocketReady, onSocketDown, onMe
         if (statusCode === DisconnectReason.loggedOut) {
           onStatus('offline', { reason: 'logged-out' });
           log.error(
-            'Session logout/banned dari sisi WhatsApp. Hapus isi folder auth_session lalu jalankan ulang untuk scan QR baru.'
+            `Session logout/banned dari sisi WhatsApp. Hapus isi folder ${config.authDir} lalu jalankan ulang untuk scan QR baru.`
           );
           return; // JANGAN auto-reconnect — percuma, creds sudah tidak valid
         }
@@ -92,8 +96,12 @@ function startBaileys({ config, log, onStatus, onSocketReady, onSocketDown, onMe
   connect().catch((err) => log.error({ err: err.message }, 'Koneksi awal gagal'));
 
   return {
+    /** Hentikan akun: tutup soket TANPA logout (sesi tetap tersimpan di authDir). */
     stop() {
       stopped = true;
+      if (current) {
+        try { current.end(undefined); } catch { /* sudah tertutup */ }
+      }
     }
   };
 }

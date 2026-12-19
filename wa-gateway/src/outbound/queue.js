@@ -18,6 +18,9 @@ const { lookupLid } = require('../db/identityMap');
 function createOutboundQueue({ config, publishers, limiter, log, mediaStore }) {
   let sock = null;
   const queue = [];
+  // Alasan akun tidak bisa mengirim (mis. 'account_offline' saat nomor logout
+  // atau dinonaktifkan). Null = tunggu soket seperti biasa.
+  let offlineReason = null;
   let running = false;
   const MAX_ATTEMPTS = 5;
   // Setiap baris log milik akun WA antrean ini.
@@ -46,7 +49,19 @@ function createOutboundQueue({ config, publishers, limiter, log, mediaStore }) {
 
   function setSocket(s) {
     sock = s;
+    offlineReason = null;
     kick();
+  }
+
+  /** Tandai akun tidak bisa mengirim: pesan di antrean dan yang datang kemudian langsung gagal. */
+  function setOffline(reason) {
+    offlineReason = reason || 'account_offline';
+    sock = null;
+    kick();
+  }
+
+  function isOffline() {
+    return !!offlineReason;
   }
 
   function clearSocket() {
@@ -95,6 +110,21 @@ function createOutboundQueue({ config, publishers, limiter, log, mediaStore }) {
   async function loop() {
     while (queue.length) {
       if (!sock) {
+        if (offlineReason) {
+          // Akun logout/dinonaktifkan: gagal segera, JANGAN dialihkan ke nomor lain.
+          const item = queue.shift();
+          logOut({
+            direction: 'outbound',
+            phone: String(item.to || ''),
+            app: item.app || 'gateway',
+            status: `failed:${offlineReason}`,
+            mediaType: item.media ? item.media.type : null,
+            clientId: item.clientId
+          });
+          ack(item, 'failed', offlineReason);
+          done(item, `failed:${offlineReason}`);
+          continue;
+        }
         // koneksi WA belum siap — tunggu tanpa membuang antrian
         await sleep(1000);
         continue;
@@ -242,7 +272,7 @@ function createOutboundQueue({ config, publishers, limiter, log, mediaStore }) {
     return null;
   }
 
-  return { setSocket, clearSocket, enqueue, sendSystem, resolveJid: toJid };
+  return { setSocket, clearSocket, setOffline, isOffline, enqueue, sendSystem, resolveJid: toJid };
 }
 
 module.exports = { createOutboundQueue };

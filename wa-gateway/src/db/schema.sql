@@ -18,7 +18,7 @@ CREATE TABLE IF NOT EXISTS rate_limits (
 
 CREATE TABLE IF NOT EXISTS message_log (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
-  direction TEXT CHECK(direction IN ('inbound','outbound')),
+  direction TEXT CHECK(direction IN ('inbound','outbound','forward')),  -- forward = pesan diteruskan ke app (statistik)
   phone_number TEXT,                      -- LID/JID (identifier teknis)
   app_name TEXT,
   status TEXT,
