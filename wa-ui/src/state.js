@@ -38,7 +38,24 @@ function setQr(value) {
   qrAt = value ? new Date().toISOString() : null;
 }
 
+// Multi-nomor: status & QR per akun dari wa/account/<id>/status|qr.
+const akun = new Map(); // id -> { status, reason, at, qr, qrAt }
+
+function recordAccount(id, status, reason) {
+  const a = akun.get(id) || {};
+  akun.set(id, { ...a, status, reason: reason || '', at: new Date().toISOString(),
+    ...(status === 'online' ? { qr: null, qrAt: null } : {}) });
+}
+
+function setAccountQr(id, value) {
+  const a = akun.get(id) || { status: 'unknown' };
+  akun.set(id, { ...a, qr: value || null, qrAt: value ? new Date().toISOString() : null });
+}
+
 module.exports = {
+  recordAccount,
+  setAccountQr,
+  getAccount: (id) => akun.get(id) || { status: 'unknown', reason: '', at: null, qr: null, qrAt: null },
   record,
   setQr,
   getCurrent: () => current,

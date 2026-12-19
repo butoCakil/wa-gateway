@@ -179,6 +179,7 @@ const statusLabel = (s, reason) => {
     if (reason === 'shutdown') return 'Dihentikan';
     return 'Terputus';
   }
+  if (s === 'stopped') return 'Dinonaktifkan';
   return 'Belum ada kabar';
 };
 
@@ -232,6 +233,7 @@ function layout({ title, active, body, gatewayLabel }) {
     ['/', 'Ringkasan'],
     ['/messages', 'Lalu lintas pesan'],
     ['/contacts', 'Kontak'],
+    ['/numbers', 'Nomor WA'],
     ['/pairing', 'Pemindaian QR'],
     ['/apps', 'Aplikasi'],
     ['/integrations', 'Integrasi'],

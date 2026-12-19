@@ -165,6 +165,10 @@ client.on('connect', () => {
   client.subscribe('wa/gateway/status', { qos: 1 }, (err) => {
     if (err) log.error({ err: err.message }, 'Gagal subscribe status');
   });
+  // Nomor tambahan (multi-nomor). Butuh ACL: topic read wa/account/+/status
+  client.subscribe('wa/account/+/status', { qos: 1 }, (err) => {
+    if (err) log.error({ err: err.message }, 'Gagal subscribe status nomor tambahan');
+  });
 });
 
 client.on('error', (err) => log.error({ err: err.message }, 'MQTT error'));
@@ -185,6 +189,11 @@ client.on('offline', () => {
 client.on('message', (topic, buf) => {
   let p;
   try { p = JSON.parse(buf.toString('utf8')); } catch { return; }
+
+  if (topic.startsWith('wa/account/')) {
+    statusNomorTambahan(topic.split('/')[2], p);
+    return;
+  }
 
   lastStatusAt = Date.now();
   recovered('heartbeat_lost', 'Gateway kembali terpantau', 'Status gateway kembali diterima.');
@@ -248,6 +257,56 @@ client.on('message', (topic, buf) => {
   lastStatus = status;
   log.debug({ status, reason }, 'Status diterima');
 });
+
+// ---------- Nomor tambahan (wa/account/<id>/status) ----------
+// Nomor default sudah dipantau lewat wa/gateway/status di atas, jadi dilewati
+// agar tidak ada alert ganda. Nomor tambahan yang logout TIDAK pulih sendiri:
+// pesan app yang memakainya gagal (account_offline) sampai QR dipindai ulang.
+const defaultAccountId = () =>
+  (CFG.gatewayEnv && readEnvValue(CFG.gatewayEnv, 'ACCOUNT_ID')) || 'default';
+const lastAccountStatus = new Map();
+
+function statusNomorTambahan(id, p) {
+  if (!id || id === defaultAccountId()) return;
+  const status = p.status;
+  const reason = p.reason || '';
+  if (p.heartbeat && lastAccountStatus.get(id) === status) return;
+  lastAccountStatus.set(id, status);
+  const k = (s) => `akun_${id}_${s}`;
+  const nama = `Nomor <b>${id}</b>`;
+
+  if (status === 'online') {
+    recovered(k('logout'), `Nomor ${id} kembali online`, `${nama} tersambung lagi ke WhatsApp.`);
+    recovered(k('offline'), `Nomor ${id} kembali online`, `${nama} tersambung lagi ke WhatsApp.`);
+    recovered(k('conflict'), `Nomor ${id} kembali online`, 'Konflik koneksi teratasi.');
+  } else if (status === 'stopped') {
+    // Dinonaktifkan sendiri dari panel: bukan gangguan, hapus jejak alert tanpa kabar.
+    for (const s of ['logout', 'offline', 'conflict']) delete alertState[k(s)];
+    persistState();
+  } else if (status === 'offline' && reason === 'logged-out') {
+    alert(
+      k('logout'),
+      `Nomor ${id} LOGOUT`,
+      `${nama} keluar dari WhatsApp. <b>Pesan aplikasi yang memakai nomor ini GAGAL</b> ` +
+      '(<code>account_offline</code>), tidak dialihkan ke nomor default.\n\n' +
+      'Buka panel \u2192 Nomor WA \u2192 QR, lalu pindai dari HP pemilik nomor.'
+    );
+  } else if (status === 'offline' && reason === 'connection-replaced') {
+    alert(
+      k('conflict'),
+      `Nomor ${id}: koneksi diambil alih`,
+      `${nama} dipakai proses/perangkat lain (conflict). Pastikan tidak ada gateway ganda.`
+    );
+  } else if (status === 'offline' && reason !== 'shutdown' && reason !== 'lwt') {
+    alert(
+      k('offline'),
+      `Nomor ${id} offline`,
+      `${nama} terputus dari WhatsApp (alasan: <code>${reason || 'tidak diketahui'}</code>). ` +
+      'Gateway mencoba menyambung ulang otomatis.'
+    );
+  }
+  log.debug({ account: id, status, reason }, 'Status nomor tambahan diterima');
+}
 
 // ---------- Lapis 2: heartbeat hilang ----------
 setInterval(() => {

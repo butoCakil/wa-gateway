@@ -1,4 +1,4 @@
-const { esc, layout, pulseStrip, statusClass, secretSpan } = require('./view');
+const { esc, layout, pulseStrip, statusClass, statusLabel, secretSpan } = require('./view');
 const db = require('./db');
 
 const fmtTime = (s) => (s ? new Date(s.includes('T') ? s : s.replace(' ', 'T') + 'Z').toLocaleString('id-ID') : '—');
@@ -277,10 +277,10 @@ function overview({ current, pulse, stats, procs, dailyLimit, ser, usage, apps, 
 }
 
 /* ---------- Lalu lintas pesan ---------- */
-function messages({ rows, filter, client, q, page, hasNext, clients, byTarget, fails, gatewayLabel }) {
+function messages({ rows, filter, client, q, page, hasNext, clients, byTarget, fails, gatewayLabel, account = '', accounts = [] }) {
   const qs = (o) => {
     const p = new URLSearchParams();
-    const v = { f: filter, client, q, page: 1, ...o };
+    const v = { f: filter, client, q, akun: account, page: 1, ...o };
     for (const [k, x] of Object.entries(v)) if (x && !(k === 'f' && x === 'all') && !(k === 'page' && Number(x) <= 1)) p.set(k, x);
     const t = p.toString();
     return '/messages' + (t ? '?' + t : '');
@@ -331,8 +331,12 @@ function messages({ rows, filter, client, q, page, hasNext, clients, byTarget, f
         <option value="">Semua klien</option>
         ${(clients || []).map((c) => `<option value="${esc(c)}" ${c === client ? 'selected' : ''}>${esc(c)}</option>`).join('')}
       </select>
+      ${accounts.length > 1 ? `<select name="akun" style="width:170px">
+        <option value="">Semua nomor</option>
+        ${accounts.map((a) => `<option value="${esc(a.id)}" ${a.id === account ? 'selected' : ''}>${esc(a.label)}</option>`).join('')}
+      </select>` : ''}
       <button class="btn" type="submit">Terapkan</button>
-      ${client || q ? `<a href="${esc(qs({ client: '', q: '', page: 1 }))}">hapus filter</a>` : ''}
+      ${client || q || account ? `<a href="${esc(qs({ client: '', q: '', akun: '', page: 1 }))}">hapus filter</a>` : ''}
     </form>
     ${!hasClientData ? '<div class="note">Kolom <b>Klien</b> terisi untuk pesan keluar yang dikirim setelah gateway versi baru dijalankan; pesan lama tampil <span class="faint">—</span>.</div>' : ''}
     ${body}
@@ -393,7 +397,7 @@ function contacts({ rows, search, notes, flash, gatewayLabel }) {
 }
 
 /* ---------- Pemindaian QR ---------- */
-function pairing({ current, qrSvg, qrAt, authCmd, gatewayLabel }) {
+function pairing({ current, qrSvg, qrAt, authCmd, gatewayLabel, numbers = [], akun = null, restartCmd = null }) {
   let panel;
   if (qrSvg) {
     panel = `<div class="qr">${qrSvg}</div>
@@ -402,7 +406,7 @@ function pairing({ current, qrSvg, qrAt, authCmd, gatewayLabel }) {
       kalau sudah kedaluwarsa.</p>
       <p class="faint mono" style="font-size:11px">kode diterima ${esc(new Date(qrAt).toLocaleString('id-ID'))}</p>`;
   } else if (current.status === 'online') {
-    panel = `<div class="note" style="border-left-color:var(--ok)"><b>Gateway sudah tersambung.</b>
+    panel = `<div class="note" style="border-left-color:var(--ok)"><b>${akun ? 'Nomor ini' : 'Gateway'} sudah tersambung.</b>
       Tidak ada yang perlu dipindai.</div>`;
   } else {
     panel = `<div class="empty">Tidak ada kode QR yang menunggu.<br><br>
@@ -413,23 +417,151 @@ function pairing({ current, qrSvg, qrAt, authCmd, gatewayLabel }) {
     title: 'Pemindaian QR', active: '/pairing', gatewayLabel,
     body: `<h1>Pemindaian QR</h1>
     <p class="sub">Tautkan nomor WhatsApp ke gateway tanpa membuka terminal.</p>
+    ${numbers.length ? `<div class="filters" style="flex-wrap:wrap;margin-bottom:12px">
+      <a href="/pairing" class="${akun ? '' : 'on'}">Nomor default</a>
+      ${numbers.map((n) => `<a href="/pairing?akun=${encodeURIComponent(n.id)}" class="${n.id === akun ? 'on' : ''}">${esc(n.label)}</a>`).join('')}
+    </div>` : ''}
     ${panel}
     ${current.status === 'offline' && current.reason === 'logged-out'
       ? `<h2>Sesi keluar</h2>
         <div class="note"><b>Sesi lama sudah tidak berlaku.</b> Kode QR baru hanya muncul setelah
         data sesi lama dihapus. Jalankan di server gateway:
-        <pre>pm2 stop wa-gateway
+        <pre>${restartCmd ? esc(restartCmd) : `pm2 stop wa-gateway
 ${esc(authCmd)}
-pm2 start wa-gateway</pre>
+pm2 start wa-gateway`}</pre>
         Kode QR akan muncul di halaman ini beberapa detik kemudian.</div>` : ''}`
   });
 }
 
+
+/* ---------- Nomor WA (multi-nomor) ---------- */
+
+/**
+ * Pilihan nomor untuk sebuah app: nomor bawaan atau salah satu nomor tambahan.
+ * `numbers` = [{ id, label, phone, status }], `current` = id akun app (null = bawaan).
+ */
+function numberSelect(numbers, current, name = 'account') {
+  return `<select name="${esc(name)}" style="width:220px">
+    <option value="" ${current ? '' : 'selected'}>Nomor default</option>
+    ${numbers.map((n) => `<option value="${esc(n.id)}" ${n.id === current ? 'selected' : ''}>${esc(n.label)}${n.phone ? ` (${esc(n.phone)})` : ''}${n.status !== 'active' ? ` — ${esc(n.status)}` : ''}</option>`).join('')}
+  </select>`;
+}
+
+/** Form kecil "nomor yang dipakai" untuk satu app; mengirim ke /numbers/assign. */
+function assignForm(app, numbers, current, back) {
+  return `<form method="post" action="/numbers/assign" class="row" style="margin:0;gap:5px">
+    <input type="hidden" name="app" value="${esc(app)}"><input type="hidden" name="back" value="${esc(back)}">
+    ${numberSelect(numbers, current)}
+    <button class="btn" type="submit">Simpan</button></form>`;
+}
+
+const STATUS_AKUN = {
+  active: 'aktif', linking: 'menunggu tautan', pending: 'menunggu persetujuan',
+  disabled: 'nonaktif', logged_out: 'logout'
+};
+
+function numbersPage({ def, accounts, live, usage, admin, appLabel, authDir, flash, defaultAccountId, gatewayLabel }) {
+  const conn = (st) => `<span class="dot ${statusClass(st.status, st.reason)}"></span> ${esc(statusLabel(st.status, st.reason))}`;
+  const pakai = (u) => u ? `${u.terkirim} terkirim · ${u.gagal} gagal · ${u.masuk} masuk` : '<span class="faint">—</span>';
+  const appList = (apps) => apps.length
+    ? apps.map((a) => esc(appLabel(a))).join('<br>')
+    : '<span class="faint">belum ada</span>';
+
+  const rows = [`<tr>
+      <td><b>Nomor default</b><br><span class="faint">${esc(defaultAccountId)}</span></td>
+      <td data-l="Nomor">${esc(def.phone || '—')}</td>
+      <td data-l="Sambungan">${conn(def.live)}</td>
+      <td data-l="Aplikasi"><span class="faint">semua yang tidak memakai nomor lain</span></td>
+      <td data-l="Hari ini">${pakai(usage[defaultAccountId])}</td>
+      <td><a class="btn" href="/pairing">QR</a></td></tr>`]
+    .concat(accounts.map((a) => `<tr>
+      <td><b>${esc(a.label)}</b><br><span class="faint">${esc(a.id)}</span>
+        <br><span class="tag ${a.status === 'active' ? 'out' : a.status === 'disabled' ? 'dim' : 'bad'}">${esc(STATUS_AKUN[a.status] || a.status)}</span></td>
+      <td data-l="Nomor">${esc(a.phone || '—')}</td>
+      <td data-l="Sambungan">${a.status === 'active' || a.status === 'linking' ? conn(live(a.id)) : '<span class="faint">tidak dijalankan</span>'}</td>
+      <td data-l="Aplikasi">${appList(a.apps)}</td>
+      <td data-l="Hari ini">${pakai(usage[a.id])}</td>
+      <td class="row" style="gap:5px">
+        <a class="btn" href="/pairing?akun=${encodeURIComponent(a.id)}">QR</a>
+        <form method="post" action="/numbers/toggle" style="margin:0">
+          <input type="hidden" name="id" value="${esc(a.id)}">
+          <button class="btn" type="submit" ${a.status === 'disabled' ? '' : `onclick="return confirm('Nonaktifkan ${esc(a.label)}?\\n\\nSambungan diputus (sesi tetap tersimpan). Pesan dari aplikasinya akan gagal, tidak dialihkan ke nomor default.')"`}>${a.status === 'disabled' ? 'Aktifkan' : 'Nonaktifkan'}</button>
+        </form>
+        ${a.apps.length ? '' : `<form method="post" action="/numbers/remove" style="margin:0">
+          <input type="hidden" name="id" value="${esc(a.id)}">
+          <button class="btn warn" type="submit" onclick="return confirm('Hapus nomor ${esc(a.label)} dari gateway?')">Hapus</button></form>`}
+      </td></tr>`)).join('');
+
+  const edits = accounts.map((a) => `<details class="card" style="margin-bottom:8px">
+    <summary style="cursor:pointer"><b>${esc(a.label)}</b> <span class="faint">${esc(a.id)}</span></summary>
+    <form method="post" action="/numbers/edit" style="margin-top:12px">
+      <input type="hidden" name="id" value="${esc(a.id)}">
+      <div style="margin-bottom:8px"><input type="text" name="label" value="${esc(a.label)}" maxlength="60" required
+        style="width:100%;max-width:560px" placeholder="Nama tampilan"></div>
+      <div style="margin-bottom:8px"><input type="text" name="phone" value="${esc(a.phone)}" required
+        style="width:100%;max-width:560px" placeholder="Nomor WA gateway ini, mis. 0857…"></div>
+      <div style="margin-bottom:4px"><input type="text" name="admins" value="${esc(a.admins.map((x) => x.phone).join(', '))}"
+        style="width:100%;max-width:560px" placeholder="Nomor admin mitra (opsional, maks 2: utama, cadangan)"></div>
+      <div class="faint" style="font-size:12px;margin-bottom:10px">${a.admins.length
+        ? a.admins.map((x) => `${esc(x.phone)}: ${x.confirmed ? '<span style="color:var(--ok)">sudah konfirmasi</span>' : 'belum konfirmasi'}`).join(' · ')
+        : 'Admin mitra menerima pemberitahuan gangguan nomor ini (setelah konfirmasi lewat chat).'}</div>
+      <button class="btn" type="submit">Simpan perubahan</button>
+    </form></details>`).join('');
+
+  return layout({
+    title: 'Nomor WA', active: '/numbers', gatewayLabel,
+    body: `<h1>Nomor WA</h1>
+    <p class="sub">Nomor WhatsApp yang dijalankan gateway. Setiap aplikasi memakai satu nomor:
+    nomor default, atau nomor lain yang dipilih di halaman Aplikasi / Integrasi.</p>
+    ${flash ? `<div class="flash ${flash.ok ? '' : 'bad'}">${esc(flash.msg)}</div>` : ''}
+
+    <div class="wrapper"><table class="cfg">
+      <thead><tr><th>Nomor</th><th>WA</th><th>Sambungan</th><th>Aplikasi</th><th>Hari ini</th><th></th></tr></thead>
+      <tbody>${rows}</tbody></table></div>
+
+    <h2>Pemberitahuan ke nomor saya</h2>
+    <div class="card">
+      <form method="post" action="/numbers/admin">
+        <label class="row" style="gap:8px;margin-bottom:10px">
+          <input type="checkbox" name="enabled" value="1" ${admin.enabled ? 'checked' : ''}>
+          Kirim pemberitahuan gateway (pendaftaran nomor baru, nomor logout/terputus) ke nomor WA saya</label>
+        <div class="row" style="gap:8px">
+          <input type="text" name="phone" value="${esc(admin.phone)}" placeholder="Nomor WA saya, mis. 0812…" style="width:240px">
+          <button class="btn" type="submit">Simpan</button>
+        </div>
+      </form>
+      <p class="faint" style="margin-bottom:0;font-size:12px">Dikirim oleh nomor default. Nomor ini harus pernah
+      chat ke nomor default lebih dulu. Pengiriman pemberitahuan aktif setelah tahap pendaftaran lewat chat terpasang.</p>
+    </div>
+
+    ${accounts.length ? `<h2>Ubah nomor</h2>${edits}` : ''}
+
+    <h2>Tambah nomor</h2>
+    <div class="card">
+      <form method="post" action="/numbers/add">
+        <div class="row" style="margin-bottom:10px">
+          <input type="text" name="id" placeholder="id-nomor" pattern="[a-z0-9][a-z0-9_-]{1,31}"
+                 title="huruf kecil, angka, - atau _ (2–32 karakter)" required style="width:180px">
+          <input type="text" name="label" placeholder="Nama tampilan" maxlength="60" required style="width:220px">
+          <input type="text" name="phone" placeholder="Nomor WA, mis. 0857…" required style="width:200px">
+        </div>
+        <div style="margin-bottom:10px"><input type="text" name="admins" style="width:100%;max-width:560px"
+          placeholder="Nomor admin mitra (opsional, maks 2: utama, cadangan)"></div>
+        <button class="btn" type="submit">Tambah &amp; tampilkan QR</button>
+      </form>
+      <p class="faint" style="margin-bottom:0;font-size:12px">Setelah ditambah, gateway langsung menyiapkan
+      sambungan dan kode QR muncul di halaman Pemindaian QR. Pindai dari HP pemilik nomor
+      (Perangkat Tertaut → Tautkan perangkat). Sesi disimpan di <code>${esc(authDir)}/&lt;id&gt;</code>.</p>
+    </div>`
+  });
+}
+
 /* ---------- Aplikasi ---------- */
-function apps({ apps, flash, newToken, gatewayLabel }) {
+function apps({ apps, flash, newToken, gatewayLabel, numbers = [], accountOf = () => null }) {
   const rows = apps.map((a, i) => `<tr>
       <td><b>${esc(a.label)}</b><br><span class="faint">${esc(a.name)}</span></td>
       <td class="faint">wa/route/query/${esc(a.name)}<br>wa/inbound/${esc(a.name)}<br>wa/outbound/${esc(a.name)}</td>
+      <td data-l="Nomor">${assignForm(a.name, numbers, accountOf(a.name), '/apps')}</td>
       <td><form method="post" action="/apps/remove" style="margin:0">
         <input type="hidden" name="name" value="${esc(a.name)}">
         <button class="btn warn" type="submit"
@@ -443,11 +575,11 @@ function apps({ apps, flash, newToken, gatewayLabel }) {
     ${flash ? `<div class="flash ${flash.ok ? '' : 'bad'}">${esc(flash.msg)}</div>` : ''}
 
     <div class="wrapper"><table>
-      <thead><tr><th>Aplikasi</th><th>Jalur MQTT</th><th></th></tr></thead>
-      <tbody>${rows || '<tr><td colspan="3" class="faint">Belum ada aplikasi terdaftar.</td></tr>'}</tbody>
+      <thead><tr><th>Aplikasi</th><th>Jalur MQTT</th><th>Nomor</th><th></th></tr></thead>
+      <tbody>${rows || '<tr><td colspan="4" class="faint">Belum ada aplikasi terdaftar.</td></tr>'}</tbody>
     </table></div>
-    <div class="note">Perubahan daftar ini baru berlaku setelah gateway dijalankan ulang —
-    tombolnya muncul otomatis setelah Anda menyimpan.</div>
+    <div class="note">Perubahan daftar aplikasi dan pilihan nomor dimuat gateway otomatis dalam
+    beberapa detik, tanpa restart.</div>
 
     <h2>Tambah aplikasi</h2>
     <div class="card">
@@ -600,7 +732,7 @@ function urlWithSecrets(u) {
   return secretSpan(full, mask);
 }
 
-function integrations({ clients, stats, flash, newToken, apiBase, botNumber, gatewayLabel }) {
+function integrations({ clients, stats, flash, newToken, apiBase, botNumber, gatewayLabel, numbers = [], accountOf = () => null }) {
   const rows = clients.map((c) => {
     const adaNomor = (c.numbers || []).length > 0;
     const nomor = adaNomor
@@ -620,6 +752,7 @@ function integrations({ clients, stats, flash, newToken, apiBase, botNumber, gat
       <td data-l="Nomor">${nomor}${peringatan}</td>
       <td data-l="Webhook">${c.webhook_url ? urlWithSecrets(c.webhook_url) : '<span class="faint">— (kirim saja)</span>'}${c.payload_format === 'fonnte_like' ? ' <span class="tag dim">fonnte_like</span>' : ''}
         ${c.route_check_url ? `<br><span class="faint" style="font-size:11px">route check:</span> ${urlWithSecrets(c.route_check_url)}` : ''}</td>
+      <td data-l="Nomor WA">${assignForm(`api/${c.id}`, numbers, accountOf(`api/${c.id}`), '/integrations')}</td>
       <td data-l="7 hari">${st ? `${st.ok || 0} terkirim<br>${st.gagal ? `<a href="/messages?f=fail&client=${encodeURIComponent(c.id)}" style="color:var(--crit)">${st.gagal} gagal</a>` : '0 gagal'}` : '<span class="faint">—</span>'}</td>
       <td class="row" style="gap:5px">
         <form method="post" action="/integrations/token" style="margin:0">
@@ -654,7 +787,7 @@ function integrations({ clients, stats, flash, newToken, apiBase, botNumber, gat
 
     <h2>Aplikasi terhubung</h2>
     <div class="wrapper">${clients.length
-      ? `<table class="cfg"><thead><tr><th>Aplikasi</th><th>Status</th><th>Token</th><th>Nomor</th><th>Webhook</th><th>7 hari</th><th></th></tr></thead>
+      ? `<table class="cfg"><thead><tr><th>Aplikasi</th><th>Status</th><th>Token</th><th>Nomor penerima</th><th>Webhook</th><th>Nomor WA</th><th>7 hari</th><th></th></tr></thead>
          <tbody>${rows}</tbody></table>`
       : '<div class="empty">Belum ada aplikasi terhubung. Tambahkan di bawah.</div>'}</div>
 
@@ -712,6 +845,11 @@ function integrations({ clients, stats, flash, newToken, apiBase, botNumber, gat
           <code>{"phone_number":"62xxx"}</code>, dijawab <code>{"is_user":true|false}</code>. Hasilnya di-cache
           untuk mengurangi beban ke server aplikasi.</div>
         </div>
+        ${numbers.length ? `<div style="margin-bottom:12px">
+          <label style="display:block;font-size:13px;margin-bottom:5px">Nomor WA yang dipakai</label>
+          ${numberSelect(numbers, null)}
+          <div class="faint" style="font-size:12px;margin-top:4px">Nomor gateway untuk mengirim dan menerima pesan aplikasi ini.</div>
+        </div>` : ''}
         <div style="margin-bottom:12px">
           <label style="display:block;font-size:13px;margin-bottom:5px">Format payload</label>
           <select name="payload_format" style="width:220px">
@@ -951,4 +1089,5 @@ function logs({ name, kind, result, gatewayLabel }) {
   });
 }
 
-module.exports = { logExplorer, logs, overview, messages, contacts, pairing, apps, integrations, config, control };
+module.exports = {
+  numbersPage, logExplorer, logs, overview, messages, contacts, pairing, apps, integrations, config, control };

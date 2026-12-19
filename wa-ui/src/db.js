@@ -96,6 +96,7 @@ const messages = (limit = 100, opts = {}) => {
   else if (o.filter === 'fail') where.push("m.status LIKE 'failed:%'");
   if (o.filter !== 'fwd') where.push("m.direction != 'forward'"); // baris penerusan hanya untuk statistik
   if (o.client && hasCol('client_id')) { where.push('m.client_id = ?'); params.push(o.client); }
+  if (o.account && hasCol('account_id')) { where.push('m.account_id = ?'); params.push(o.account); }
   if (o.q) {
     where.push(`(m.phone_number LIKE ? OR EXISTS (SELECT 1 FROM identity_map im WHERE ${MATCH_IDENTITY}
       AND (im.push_name LIKE ? OR im.real_phone LIKE ?)))`);
@@ -189,6 +190,20 @@ const heldStats = () => {
 };
 
 /** Terkirim / gagal per klien wa-api, 7 hari — untuk tabel Integrasi. */
+/** Pemakaian hari ini per nomor gateway (account_id): terkirim, gagal, masuk. */
+const accountStatsToday = () => {
+  if (!hasCol('account_id')) return {};
+  const out = {};
+  for (const r of q(`SELECT account_id a,
+        SUM(direction='outbound' AND status='sent') terkirim,
+        SUM(direction='outbound' AND status LIKE 'failed:%') gagal,
+        SUM(direction='inbound') masuk
+      FROM message_log WHERE created_at >= ${startOfToday()} GROUP BY account_id`)) {
+    out[r.a] = { terkirim: r.terkirim || 0, gagal: r.gagal || 0, masuk: r.masuk || 0 };
+  }
+  return out;
+};
+
 const clientStats = () => {
   if (!hasCol('client_id')) return {};
   const rows = q(`SELECT client_id, SUM(status='sent') ok, SUM(status LIKE 'failed:%') gagal
@@ -349,4 +364,4 @@ const appsSeen = () => {
   return (Array.isArray(rows) ? rows : []).map((r) => r.app_name);
 };
 
-module.exports = { series, usageByApp, appsSeen, contactExists, heldStats, clientStats, open, stats, messages, clientIds, failuresByTarget, repeatedFailures, contacts, failureBreakdown, perApp, dailyOut };
+module.exports = { accountStatsToday, hasCol, series, usageByApp, appsSeen, contactExists, heldStats, clientStats, open, stats, messages, clientIds, failuresByTarget, repeatedFailures, contacts, failureBreakdown, perApp, dailyOut };
