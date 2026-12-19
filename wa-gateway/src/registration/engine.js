@@ -511,6 +511,8 @@ function createRegistration(d) {
       payload_format: 'generic',
       numbers: a.notif || [],
       enabled: true,
+      // Penanda klien dari pendaftaran chat: wa-api memeriksa ulang URL-nya (https publik) setiap memanggil.
+      origin: 'registrasi',
       created_at: new Date().toISOString()
     };
     files.addClient(cfg.clientsFile, client);

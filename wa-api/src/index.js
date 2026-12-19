@@ -26,6 +26,8 @@ const mqtt = require('mqtt');
 const pino = require('pino');
 const { createStore, normalisasiNomor } = require('./store');
 const { createMedia, MediaError } = require('./media');
+const safeHttp = require('./safeHttp');
+const { createAkunLookup } = require('./akun');
 
 const log = pino({
   level: process.env.LOG_LEVEL || 'info',
@@ -62,6 +64,9 @@ const CFG = {
   // payload_format='fonnte_like' — aplikasi lama memakainya sebagai pengaman
   // anti-loop (menolak pesan yang seolah dikirim oleh nomor bot sendiri).
   deviceNumber: (process.env.BOT_DEVICE_NUMBER || '').trim(),
+  // accounts.json wa-gateway (multi-nomor). Opsional: tanpa ini semua klien memakai
+  // BOT_DEVICE_NUMBER. Klien yang app-nya dipetakan ke nomor lain memakai nomor itu.
+  accountsFile: (process.env.ACCOUNTS_FILE || '').trim(),
   // Cache route check per klien. Diukur langsung pada kitacatat-bridge:
   // 85% waktu route check habis di TLS handshake ke hosting (~0,6 detik),
   // bukan di query database (~0,1 detik). Tanpa cache, memindahkan klien
@@ -94,6 +99,20 @@ const T = {
 };
 
 const store = createStore(CFG.clientsFile, log);
+const akun = createAkunLookup(CFG.accountsFile, log);
+
+/** Nomor WA gateway yang melayani klien ini (nomor akunnya, atau nomor bawaan). */
+const nomorGateway = (klien) => akun.phoneOfClient(klien.id) || CFG.deviceNumber || null;
+
+/**
+ * POST JSON ke webhook/route check klien. Klien dari pendaftaran chat
+ * (origin = "registrasi") hanya boleh menuju https publik, diperiksa saat
+ * koneksi dibuat (lihat safeHttp.js); klien buatan panel memakai fetch biasa.
+ */
+async function panggil(klien, url, { headers, body, timeoutMs }) {
+  if (klien.origin === 'registrasi') return safeHttp.postJson(url, { headers, body, timeoutMs });
+  return fetch(url, { method: 'POST', headers, body, signal: AbortSignal.timeout(timeoutMs) });
+}
 
 const media = createMedia({
   dir: CFG.mediaDir,
@@ -236,14 +255,13 @@ async function handleRouteQuery(p) {
       continue; // false dari cache -> coba klien lain, jangan langsung reply(false)
     }
     try {
-      const res = await fetch(c.route_check_url, {
-        method: 'POST',
+      const res = await panggil(c, c.route_check_url, {
         headers: {
           'Content-Type': 'application/json',
           ...(c.webhook_token ? { Authorization: `Bearer ${c.webhook_token}` } : {})
         },
         body: JSON.stringify({ phone_number: p.phone_number }),
-        signal: AbortSignal.timeout(CFG.routeCheckTimeout)
+        timeoutMs: CFG.routeCheckTimeout
       });
       const j = await res.json().catch(() => null);
       const isUser = !!(j && j.is_user === true);
@@ -280,14 +298,13 @@ async function handleRouteQueryKlien(id, p) {
       return balas(cached);
     }
     try {
-      const res = await fetch(c.route_check_url, {
-        method: 'POST',
+      const res = await panggil(c, c.route_check_url, {
         headers: {
           'Content-Type': 'application/json',
           ...(c.webhook_token ? { Authorization: `Bearer ${c.webhook_token}` } : {})
         },
         body: JSON.stringify({ phone_number: p.phone_number }),
-        signal: AbortSignal.timeout(CFG.routeCheckTimeout)
+        timeoutMs: CFG.routeCheckTimeout
       });
       const j = await res.json().catch(() => null);
       const isUser = !!(j && j.is_user === true);
@@ -321,7 +338,7 @@ function buildPayload(msg, klien) {
 
   if (klien.payload_format === 'fonnte_like') {
     const p = {
-      device: CFG.deviceNumber,
+      device: nomorGateway(klien) || '',
       sender: msg.phone_number,
       pengirim: msg.phone_number,
       message: teks,
@@ -350,6 +367,7 @@ function buildPayload(msg, klien) {
     return p;
   }
   return {
+    gateway_number: nomorGateway(klien), // nomor WA gateway yang menerima pesan ini (62xxx)
     from: msg.from,                 // LID — kirim balik apa adanya bila ingin membalas
     phone_number: msg.phone_number, // nomor bersih 62xxx
     name: msg.push_name || null,
@@ -385,14 +403,13 @@ async function findOwnerByPhone(phone) {
       continue;
     }
     try {
-      const res = await fetch(c.route_check_url, {
-        method: 'POST',
+      const res = await panggil(c, c.route_check_url, {
         headers: {
           'Content-Type': 'application/json',
           ...(c.webhook_token ? { Authorization: `Bearer ${c.webhook_token}` } : {})
         },
         body: JSON.stringify({ phone_number: phone }),
-        signal: AbortSignal.timeout(CFG.routeCheckTimeout)
+        timeoutMs: CFG.routeCheckTimeout
       });
       const j = await res.json().catch(() => null);
       const isUser = !!(j && j.is_user === true);
@@ -422,14 +439,13 @@ async function handleInbound(msg, klienId) {
   const payload = buildPayload(msg, klien);
 
   try {
-    const res = await fetch(klien.webhook_url, {
-      method: 'POST',
+    const res = await panggil(klien, klien.webhook_url, {
       headers: {
         'Content-Type': 'application/json',
         ...(klien.webhook_token ? { Authorization: `Bearer ${klien.webhook_token}` } : {})
       },
       body: JSON.stringify(payload),
-      signal: AbortSignal.timeout(CFG.webhookTimeout)
+      timeoutMs: CFG.webhookTimeout
     });
     // Webhook menerima pesannya = nomor ini memang dilayani klien ini.
     // Menyegarkan cache di sini membuat route query berikutnya tidak perlu
@@ -489,6 +505,8 @@ function jawabHasilKirim(jawab, klien, target, ack, rute) {
         'Nomor tujuan belum pernah mengirim pesan ke bot. Minta pemilik nomor mengirim satu pesan apa pun ke nomor bot, lalu coba lagi.',
       rate_limited: 'Terlalu banyak pesan ke nomor ini dalam semenit terakhir. Coba lagi sebentar.',
       warmup_daily_limit: 'Batas kirim harian gateway sudah tercapai.',
+      account_offline:
+        'Nomor WhatsApp aplikasi ini sedang tidak tersambung (logout atau dinonaktifkan). Pesan TIDAK dialihkan ke nomor lain. Pemilik nomor perlu menautkan ulang (chat KODE TAUTAN ke nomor gateway).',
       media_missing: 'Berkas media tidak ditemukan di gateway. Cek MEDIA_DIR wa-api dan wa-gateway sama.',
       invalid_media: 'Data media tidak valid menurut gateway.'
     }[ack.reason] || null;
