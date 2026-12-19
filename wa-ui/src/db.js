@@ -204,6 +204,18 @@ const accountStatsToday = () => {
   return out;
 };
 
+/** Permintaan pendaftaran nomor mitra (tabel dibuat gateway; kosong bila gateway belum dimigrasi). */
+const registrations = () => {
+  const rows = q(`SELECT id, code, jid, phone, step, answers, status, account_id, note, created_at, updated_at
+                    FROM registrations ORDER BY id DESC LIMIT 100`);
+  if (!Array.isArray(rows)) return [];
+  return rows.map((r) => {
+    let answers = {};
+    try { answers = JSON.parse(r.answers || '{}'); } catch { /* biarkan kosong */ }
+    return { ...r, answers };
+  });
+};
+
 const clientStats = () => {
   if (!hasCol('client_id')) return {};
   const rows = q(`SELECT client_id, SUM(status='sent') ok, SUM(status LIKE 'failed:%') gagal
@@ -364,4 +376,4 @@ const appsSeen = () => {
   return (Array.isArray(rows) ? rows : []).map((r) => r.app_name);
 };
 
-module.exports = { accountStatsToday, hasCol, series, usageByApp, appsSeen, contactExists, heldStats, clientStats, open, stats, messages, clientIds, failuresByTarget, repeatedFailures, contacts, failureBreakdown, perApp, dailyOut };
+module.exports = { registrations, accountStatsToday, hasCol, series, usageByApp, appsSeen, contactExists, heldStats, clientStats, open, stats, messages, clientIds, failuresByTarget, repeatedFailures, contacts, failureBreakdown, perApp, dailyOut };

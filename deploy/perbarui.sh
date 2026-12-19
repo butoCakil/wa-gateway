@@ -20,7 +20,7 @@
 #   VM berubah, repo tidak     -> VM DIPERTAHANKAN, masuk daftar "belum di repo"
 #   keduanya berubah           -> VM DIPERTAHANKAN, versi repo disimpan di
 #                                 <berkas>.repo-baru, perlu digabung
-# Tidak pernah disentuh: .env, clients.json, accounts.json, data/, auth_session/, auth_akun/, node_modules,
+# Tidak pernah disentuh: .env, clients.json, accounts.json, registrations-keputusan.json, data/, auth_session/, auth_akun/, node_modules,
 # log, wa-media (semuanya di luar daftar berkas yang dilacak git).
 # =============================================================================
 

@@ -65,3 +65,30 @@ CREATE INDEX IF NOT EXISTS idx_held_lid ON held_messages(account_id, lid);
 -- Multi-nomor tahap 1 (Des 2026), juga di migrate() pada db/connection.js:
 --   message_log.account_id  TEXT NOT NULL DEFAULT 'default' (+ indeks)
 --   sessions & rate_limits  dibangun ulang dengan kunci (account_id, phone_number)
+
+-- Pendaftaran nomor mitra lewat chat (multi-nomor tahap 5, Des 2026).
+-- Satu baris = satu permintaan. `step` = langkah wawancara berikutnya;
+-- `status`: interview | pending (menunggu Benny) | approved (menunggu tautan) |
+-- active | rejected | cancelled | expired. `answers` = JSON isian wawancara.
+CREATE TABLE IF NOT EXISTS registrations (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  code TEXT UNIQUE,                  -- kode permintaan pendek (mis. K7M2); null selama wawancara
+  jid TEXT NOT NULL,                 -- chat pendaftar (LID/JID), tujuan balasan
+  phone TEXT,                        -- nomor bot calon (digit)
+  step TEXT NOT NULL,
+  answers TEXT NOT NULL DEFAULT '{}',
+  status TEXT NOT NULL,
+  account_id TEXT,
+  note TEXT,                         -- catatan terakhir (mis. alasan edit ditolak)
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+  updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+  decided_at DATETIME
+);
+CREATE INDEX IF NOT EXISTS idx_registrations_jid ON registrations(jid, status);
+CREATE INDEX IF NOT EXISTS idx_registrations_status ON registrations(status);
+
+-- Keputusan dari panel (berkas registrations-keputusan.json) yang sudah dijalankan.
+CREATE TABLE IF NOT EXISTS registration_decisions (
+  id TEXT PRIMARY KEY,
+  applied_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);

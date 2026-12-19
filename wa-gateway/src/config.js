@@ -146,6 +146,20 @@ module.exports = {
   // (<AUTH_ACCOUNTS_DIR>/<id akun>/). Akun bawaan tetap memakai AUTH_DIR.
   accountsFile: process.env.ACCOUNTS_FILE || 'accounts.json',
   authAccountsDir: process.env.AUTH_ACCOUNTS_DIR || 'auth_akun',
+  // Pendaftaran nomor mitra lewat chat (DAFTAR NOMOR GATEWAY). Bawaan MATI:
+  // aktifkan dengan REGISTRATION_ENABLED=1 setelah nomor admin diatur di panel.
+  registration: {
+    enabled: process.env.REGISTRATION_ENABLED === '1',
+    // clients.json milik wa-api (path yang sama dengan CLIENTS_FILE di panel/wa-api)
+    clientsFile: process.env.CLIENTS_FILE || '',
+    // Keputusan (setujui/tolak/sunting) dari panel; ditulis panel, dibaca gateway.
+    decisionsFile: process.env.REG_DECISIONS_FILE || 'registrations-keputusan.json',
+    panelUrl: process.env.PANEL_URL || '',          // tautan panel di pesan ke admin (mis. http://100.x.y.z:8090)
+    apiUrl: process.env.PUBLIC_API_URL || '',       // alamat wa-api untuk mitra (mis. https://waapi.simbiot.id)
+    maxPending: intEnv('REG_MAX_PENDING', 10),
+    interviewMinutes: intEnv('REG_INTERVIEW_MINUTES', 30),
+    downNoticeMinutes: intEnv('REG_DOWN_NOTICE_MINUTES', 10)
+  },
   // Folder media bersama dengan wa-api (inbound/ dan outbound/ di dalamnya).
   mediaDir: process.env.MEDIA_DIR || '/home/ben/wa-media',
   // Media masuk lebih besar dari ini tidak diunduh; app tetap diberi tahu

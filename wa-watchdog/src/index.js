@@ -281,7 +281,7 @@ function statusNomorTambahan(id, p) {
     recovered(k('conflict'), `Nomor ${id} kembali online`, 'Konflik koneksi teratasi.');
   } else if (status === 'stopped') {
     // Dinonaktifkan sendiri dari panel: bukan gangguan, hapus jejak alert tanpa kabar.
-    for (const s of ['logout', 'offline', 'conflict']) delete alertState[k(s)];
+    for (const s of ['offline', 'conflict']) delete alertState[k(s)];
     persistState();
   } else if (status === 'offline' && reason === 'logged-out') {
     alert(

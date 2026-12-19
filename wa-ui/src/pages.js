@@ -485,11 +485,11 @@ function numbersPage({ def, accounts, live, usage, admin, appLabel, authDir, fla
         <a class="btn" href="/pairing?akun=${encodeURIComponent(a.id)}">QR</a>
         <form method="post" action="/numbers/toggle" style="margin:0">
           <input type="hidden" name="id" value="${esc(a.id)}">
-          <button class="btn" type="submit" ${a.status === 'disabled' ? '' : `onclick="return confirm('Nonaktifkan ${esc(a.label)}?\\n\\nSambungan diputus (sesi tetap tersimpan). Pesan dari aplikasinya akan gagal, tidak dialihkan ke nomor default.')"`}>${a.status === 'disabled' ? 'Aktifkan' : 'Nonaktifkan'}</button>
+          <button class="btn" type="submit" ${a.status === 'disabled' ? '' : `onclick="return confirm('Nonaktifkan nomor ini?\\n\\nSambungan diputus (sesi tetap tersimpan). Pesan dari aplikasinya akan gagal, tidak dialihkan ke nomor default.')"`}>${a.status === 'disabled' ? 'Aktifkan' : 'Nonaktifkan'}</button>
         </form>
         ${a.apps.length ? '' : `<form method="post" action="/numbers/remove" style="margin:0">
           <input type="hidden" name="id" value="${esc(a.id)}">
-          <button class="btn warn" type="submit" onclick="return confirm('Hapus nomor ${esc(a.label)} dari gateway?')">Hapus</button></form>`}
+          <button class="btn warn" type="submit" onclick="return confirm('Hapus nomor ini dari gateway?')">Hapus</button></form>`}
       </td></tr>`)).join('');
 
   const edits = accounts.map((a) => `<details class="card" style="margin-bottom:8px">
@@ -531,7 +531,7 @@ function numbersPage({ def, accounts, live, usage, admin, appLabel, authDir, fla
         </div>
       </form>
       <p class="faint" style="margin-bottom:0;font-size:12px">Dikirim oleh nomor default. Nomor ini harus pernah
-      chat ke nomor default lebih dulu. Pengiriman pemberitahuan aktif setelah tahap pendaftaran lewat chat terpasang.</p>
+      chat ke nomor default lebih dulu. Pemberitahuan pendaftaran lewat chat aktif bila <code>REGISTRATION_ENABLED=1</code> di .env gateway.</p>
     </div>
 
     ${accounts.length ? `<h2>Ubah nomor</h2>${edits}` : ''}
@@ -565,7 +565,7 @@ function apps({ apps, flash, newToken, gatewayLabel, numbers = [], accountOf = (
       <td><form method="post" action="/apps/remove" style="margin:0">
         <input type="hidden" name="name" value="${esc(a.name)}">
         <button class="btn warn" type="submit"
-          onclick="return confirm('Hapus ${esc(a.label)} dari gateway?\n\nPesan dari nomor yang hanya dikenal aplikasi ini tidak akan diroute lagi. Bridge-nya TIDAK ikut dihentikan.')">
+          onclick="return confirm('Hapus aplikasi ini dari gateway?\n\nPesan dari nomor yang hanya dikenal aplikasi ini tidak akan diroute lagi. Bridge-nya TIDAK ikut dihentikan.')">
           Hapus</button></form></td></tr>`).join('');
 
   return layout({
@@ -757,7 +757,7 @@ function integrations({ clients, stats, flash, newToken, apiBase, botNumber, gat
       <td class="row" style="gap:5px">
         <form method="post" action="/integrations/token" style="margin:0">
           <input type="hidden" name="id" value="${esc(c.id)}">
-          <button class="btn" type="submit" onclick="return confirm('Buat token baru untuk ${esc(c.label)}?\n\nToken lama langsung tidak berlaku — aplikasi berhenti mengirim sampai token baru dipasang.')">Token baru</button>
+          <button class="btn" type="submit" onclick="return confirm('Buat token baru untuk aplikasi ini?\n\nToken lama langsung tidak berlaku — aplikasi berhenti mengirim sampai token baru dipasang.')">Token baru</button>
         </form>
         <form method="post" action="/integrations/toggle" style="margin:0">
           <input type="hidden" name="id" value="${esc(c.id)}">
@@ -765,7 +765,7 @@ function integrations({ clients, stats, flash, newToken, apiBase, botNumber, gat
         </form>
         <form method="post" action="/integrations/remove" style="margin:0">
           <input type="hidden" name="id" value="${esc(c.id)}">
-          <button class="btn warn" type="submit" onclick="return confirm('Hapus ${esc(c.label)} secara permanen?')">Hapus</button>
+          <button class="btn warn" type="submit" onclick="return confirm('Hapus aplikasi ini secara permanen?')">Hapus</button>
         </form>
       </td></tr>`;
   }).join('');
@@ -1089,5 +1089,79 @@ function logs({ name, kind, result, gatewayLabel }) {
   });
 }
 
+
+const STATUS_REG = {
+  interview: 'wawancara', pending: 'menunggu persetujuan', approved: 'menunggu tautan',
+  active: 'aktif', rejected: 'ditolak', cancelled: 'dibatalkan', expired: 'kedaluwarsa'
+};
+
+function registrationsPage({ regs, flash, enabled, gatewayLabel }) {
+  const t = (iso) => esc(String(iso || '').slice(0, 16).replace('T', ' '));
+  const list = (a) => (Array.isArray(a) ? a.join(', ') : '');
+  const pending = regs.filter((r) => r.status === 'pending');
+  const berjalan = regs.filter((r) => r.status === 'interview');
+  const riwayat = regs.filter((r) => !['pending', 'interview'].includes(r.status));
+
+  const field = (name, label, value, ph) => `<div style="margin-bottom:8px">
+      <label class="faint" style="font-size:12px;display:block;margin-bottom:2px">${label}</label>
+      <input type="text" name="${name}" value="${esc(value || '')}" placeholder="${esc(ph || '')}" style="width:100%;max-width:560px"></div>`;
+
+  const cards = pending.map((r) => {
+    const a = r.answers;
+    return `<div class="card" style="margin-bottom:12px">
+      <div class="row" style="gap:8px;margin-bottom:8px"><b>${esc(a.nama || '(tanpa nama)')}</b>
+        <span class="tag dim">${esc(r.code)}</span><span class="faint">${t(r.created_at)}</span></div>
+      ${r.note ? `<div class="flash bad">${esc(r.note)}</div>` : ''}
+      <form method="post" action="/registrations/decide">
+        <input type="hidden" name="code" value="${esc(r.code)}">
+        ${field('phone', 'Nomor bot', r.phone, '0857…')}
+        ${field('nama', 'Nama aplikasi', a.nama)}
+        ${field('id', 'ID teknis', a.id)}
+        ${field('webhook_url', 'Webhook URL (https publik; kosongkan bila hanya mengirim)', a.webhook, 'https://…')}
+        ${field('route_check_url', 'Route check URL (opsional)', a.route, 'https://…')}
+        ${field('numbers', 'Penerima notifikasi (pisahkan koma)', list(a.notif))}
+        ${field('admins', 'Admin aplikasi (maks 2, pisahkan koma)', list(a.admin))}
+        ${field('reason', 'Alasan (hanya dipakai bila ditolak)', '')}
+        <div class="row" style="gap:8px">
+          <button class="btn" type="submit" name="action" value="edit">Simpan suntingan</button>
+          <button class="btn" type="submit" name="action" value="setuju"
+            onclick="return confirm('Setujui pendaftaran ini?\\n\\nGateway langsung membuat akun nomor dan mengirim kode tautan ke pendaftar.')">Setujui</button>
+          <button class="btn warn" type="submit" name="action" value="tolak"
+            onclick="return confirm('Tolak pendaftaran ini?')">Tolak</button>
+        </div>
+      </form>
+      <p class="faint" style="font-size:12px;margin:8px 0 0">Keputusan dijalankan gateway dalam beberapa detik; muat ulang halaman ini untuk melihat hasilnya.</p>
+    </div>`;
+  }).join('');
+
+  const tabel = (rows, kolom) => rows.length
+    ? `<div class="wrapper"><table class="cfg"><thead><tr>${kolom.map((k) => `<th>${k[0]}</th>`).join('')}</tr></thead>
+        <tbody>${rows.map((r) => `<tr>${kolom.map((k) => `<td data-l="${k[0]}">${k[1](r)}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`
+    : '';
+
+  return layout({
+    title: 'Pendaftaran', active: '/registrations', gatewayLabel,
+    body: `<h1>Pendaftaran nomor</h1>
+    <p class="sub">Mitra mendaftar lewat chat ke nomor default (<code>DAFTAR NOMOR GATEWAY</code>). Permintaan yang sudah selesai
+    diwawancara muncul di sini; Anda juga bisa menyetujuinya lewat chat (<code>SETUJU kode</code> / <code>TOLAK kode</code>).</p>
+    ${enabled ? '' : '<div class="flash bad">Pendaftaran lewat chat belum aktif. Isi REGISTRATION_ENABLED=1 di .env gateway lalu jalankan ulang wa-gateway.</div>'}
+    ${flash ? `<div class="flash ${flash.ok ? '' : 'bad'}">${esc(flash.msg)}</div>` : ''}
+
+    <h2>Menunggu persetujuan (${pending.length})</h2>
+    ${cards || '<div class="empty">Tidak ada permintaan yang menunggu.</div>'}
+
+    ${berjalan.length ? `<h2>Sedang diwawancara (${berjalan.length})</h2>${tabel(berjalan, [
+      ['Nomor', (r) => esc(r.phone || '—')], ['Langkah', (r) => esc(r.step)], ['Terakhir', (r) => t(r.updated_at)]
+    ])}` : ''}
+
+    ${riwayat.length ? `<h2>Riwayat</h2>${tabel(riwayat, [
+      ['Kode', (r) => esc(r.code || '—')], ['Aplikasi', (r) => `${esc(r.answers.nama || '—')}<br><span class="faint">${esc(r.answers.id || '')}</span>`],
+      ['Nomor', (r) => esc(r.phone || '—')], ['Status', (r) => esc(STATUS_REG[r.status] || r.status)],
+      ['Waktu', (r) => t(r.updated_at)], ['Catatan', (r) => esc(r.note || '')]
+    ])}` : ''}`
+  });
+}
+
 module.exports = {
+  registrationsPage,
   numbersPage, logExplorer, logs, overview, messages, contacts, pairing, apps, integrations, config, control };

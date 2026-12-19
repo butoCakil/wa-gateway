@@ -19,6 +19,7 @@ function startBaileys({ config, log, onStatus, onSocketReady, onSocketDown, onMe
   const MAX_RECONNECT_DELAY = 60000;
   let stopped = false;
   let current = null; // soket aktif, untuk ditutup saat stop()
+  let handshakeDone = false; // soket sudah bisa dipakai meminta kode tautan (QR pertama sudah keluar)
 
   async function connect() {
     if (stopped) return;
@@ -44,6 +45,7 @@ function startBaileys({ config, log, onStatus, onSocketReady, onSocketDown, onMe
       const { connection, lastDisconnect, qr } = update;
 
       if (qr) {
+        handshakeDone = true;
         log.warn('Scan QR berikut dengan WhatsApp di HP (Perangkat Tertaut):');
         qrcode.generate(qr, { small: true });
         onStatus('qr-needed');
@@ -59,6 +61,7 @@ function startBaileys({ config, log, onStatus, onSocketReady, onSocketDown, onMe
       }
 
       if (connection === 'close') {
+        handshakeDone = false;
         onSocketDown();
         if (stopped) return; // dihentikan sengaja (akun dinonaktifkan/dihapus)
         const statusCode =
@@ -95,7 +98,28 @@ function startBaileys({ config, log, onStatus, onSocketReady, onSocketDown, onMe
 
   connect().catch((err) => log.error({ err: err.message }, 'Koneksi awal gagal'));
 
+  /**
+   * Minta kode tautan 8 karakter untuk menautkan nomor TANPA memindai QR
+   * (WhatsApp → Perangkat tertaut → Tautkan dengan nomor telepon).
+   * Hanya untuk sesi yang belum terdaftar; menunggu soket siap sampai ~30 detik.
+   * @param {string} phone nomor WhatsApp yang ditautkan (digit, format 62xxx)
+   * @returns {Promise<string>} kode, mis. "ABCD1234"
+   */
+  async function requestPairingCode(phone) {
+    const deadline = Date.now() + 30_000;
+    while (!(handshakeDone && current) && Date.now() < deadline) {
+      if (stopped) throw new Error('unit_stopped');
+      await new Promise((r) => setTimeout(r, 500));
+    }
+    if (!(handshakeDone && current)) throw new Error('socket_not_ready');
+    if (current.authState && current.authState.creds && current.authState.creds.registered) {
+      throw new Error('already_registered');
+    }
+    return current.requestPairingCode(String(phone).replace(/\D/g, ''));
+  }
+
   return {
+    requestPairingCode,
     /** Hentikan akun: tutup soket TANPA logout (sesi tetap tersimpan di authDir). */
     stop() {
       stopped = true;
