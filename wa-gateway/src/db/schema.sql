@@ -61,3 +61,7 @@ CREATE INDEX IF NOT EXISTS idx_held_lid ON held_messages(account_id, lid);
 -- migrate() pada db/connection.js, supaya database lama ikut mendapatkannya:
 --   message_log.media_type    TEXT  (null = teks, 'image', 'document')
 --   held_messages.media_json  TEXT  (JSON {type,id,mimetype,filename} atau null)
+
+-- Multi-nomor tahap 1 (Des 2026), juga di migrate() pada db/connection.js:
+--   message_log.account_id  TEXT NOT NULL DEFAULT 'default' (+ indeks)
+--   sessions & rate_limits  dibangun ulang dengan kunci (account_id, phone_number)
