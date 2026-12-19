@@ -28,6 +28,7 @@ const pages = require('./pages');
 const registry = require('./registry');
 const confmodel = require('./confmodel');
 const { createNotes } = require('./notes');
+const akunfile = require('./accountsfile');
 const { loginPage, esc } = require('./view');
 
 const log = pino({
@@ -67,6 +68,16 @@ const CFG = {
   contactNotesFile: (process.env.CONTACT_NOTES_FILE || path.join(__dirname, '..', 'contact-notes.json')).trim()
 };
 
+// Multi-nomor: lokasi accounts.json dan folder sesi nomor tambahan mengikuti .env gateway
+// (relatif terhadap folder gateway), kecuali ditimpa ACCOUNTS_FILE di .env panel.
+{
+  const gwDir = path.dirname(CFG.gatewayEnv);
+  CFG.accountsFile = (process.env.ACCOUNTS_FILE || '').trim() ||
+    path.resolve(gwDir, ops.readEnvValue(CFG.gatewayEnv, 'ACCOUNTS_FILE') || 'accounts.json');
+  CFG.authAccountsDir = path.resolve(gwDir, ops.readEnvValue(CFG.gatewayEnv, 'AUTH_ACCOUNTS_DIR') || 'auth_akun');
+  CFG.defaultAccountId = ops.readEnvValue(CFG.gatewayEnv, 'ACCOUNT_ID') || 'default';
+}
+
 // Zona waktu "hari ini": satu sumber kebenaran = .env gateway (kecuali ditimpa di .env panel).
 if (!process.env.DAY_UTC_OFFSET_HOURS) {
   const v = ops.readEnvValue(CFG.gatewayEnv, 'DAY_UTC_OFFSET_HOURS');
@@ -97,7 +108,7 @@ const client = mqtt.connect(CFG.mqttUrl, {
 
 client.on('connect', () => {
   log.info('MQTT terhubung');
-  client.subscribe(['wa/gateway/status', 'wa/gateway/qr'], { qos: 1 }, (err) => {
+  client.subscribe(['wa/gateway/status', 'wa/gateway/qr', 'wa/account/+/status', 'wa/account/+/qr'], { qos: 1 }, (err) => {
     if (err) log.error({ err: err.message }, 'Gagal subscribe');
   });
 });
@@ -111,6 +122,11 @@ client.on('message', (topic, buf) => {
     if (p.status === 'online') state.setQr(null); // QR tidak relevan lagi
   } else if (topic === 'wa/gateway/qr') {
     state.setQr(p.qr || null);
+  } else {
+    const m = topic.match(/^wa\/account\/([^/]+)\/(status|qr)$/);
+    if (!m) return;
+    if (m[2] === 'status') state.recordAccount(m[1], p.status, p.reason);
+    else state.setAccountQr(m[1], p.qr || null);
   }
 });
 
@@ -165,6 +181,34 @@ const notes = createNotes(CFG.contactNotesFile);
 const envPathOf = { gateway: CFG.gatewayEnv, api: CFG.waApiEnv, watchdog: CFG.watchdogEnv };
 
 /**
+ * wa-gateway memuat ulang REGISTERED_APPS / APP_LABELS_JSON / MENU_HIDDEN_APPS
+ * sendiri tanpa restart. Agar banner tidak meminta restart hanya karena daftar
+ * app berubah, panel mencatat isi .env gateway (tanpa kunci itu) saat pertama
+ * melihat proses gateway yang sedang berjalan, lalu membandingkannya.
+ */
+const GW_RELOADABLE = new Set(['REGISTERED_APPS', 'APP_LABELS_JSON', 'MENU_HIDDEN_APPS']);
+let gwBaseline = { startedAt: 0, sig: null };
+function gwEnvSig() {
+  try {
+    return fs.readFileSync(CFG.gatewayEnv, 'utf8').split('\n')
+      .filter((l) => !GW_RELOADABLE.has(l.split('=')[0].trim())).join('\n');
+  } catch { return null; }
+}
+/** true = .env gateway berubah pada kunci yang butuh restart (atau tidak bisa dipastikan). */
+function gatewayEnvChangedSince(startedAt) {
+  const sig = gwEnvSig();
+  if (Math.abs(gwBaseline.startedAt - startedAt) > 5000) {
+    // Proses gateway baru terlihat: jadikan patokan hanya bila .env belum diubah sejak ia mulai.
+    let mtime = 0;
+    try { mtime = fs.statSync(CFG.gatewayEnv).mtimeMs; } catch { /* abaikan */ }
+    if (mtime > startedAt + 2000) return true; // tidak bisa dipastikan: pakai aturan lama
+    gwBaseline = { startedAt, sig };
+    return false;
+  }
+  return sig !== gwBaseline.sig;
+}
+
+/**
  * Proses yang .env-nya diubah SETELAH proses itu mulai (nilai baru belum berlaku).
  * Dibandingkan: waktu ubah berkas .env vs waktu mulai proses menurut PM2.
  */
@@ -180,6 +224,7 @@ async function pendingRestarts() {
     const proc = procs.find((x) => x.name === svc.proc);
     if (!proc || proc.status !== 'online' || !proc.uptimeMs) continue;
     const startedAt = Date.now() - proc.uptimeMs;
+    if (svc.id === 'gateway' && !gatewayEnvChangedSince(startedAt)) continue;
     if (mtime > startedAt + 2000) {
       out.push({ proc: svc.proc, envAt: mtime, startedAt, canRestart: CFG.pm2Apps.includes(svc.proc) });
     }
@@ -282,6 +327,131 @@ const server = http.createServer(async (req, res) => {
       return reg.concat(extra);
     };
 
+    // ---- Multi-nomor ----
+    const akunData = () => akunfile.baca(CFG.accountsFile);
+    const numberList = () => akunData().accounts.map((a) => ({ id: a.id, label: a.label, phone: a.phone, status: a.status }));
+    const accountOfFn = () => { const d = akunData(); return (app) => akunfile.akunApp(d, app); };
+    const appLabelFn = () => {
+      const reg = ops.readApps(CFG.gatewayEnv);
+      const klien = CFG.clientsFile ? ops.bacaKlien(CFG.clientsFile) : [];
+      return (name) => {
+        const r = reg.find((a) => a.name === name);
+        if (r) return r.label;
+        const k = name.startsWith('api/') && klien.find((c) => c.id === name.slice(4));
+        return k ? k.label : name;
+      };
+    };
+    const simpanAkun = (data, okMsg) => {
+      const r = akunfile.simpan(CFG.accountsFile, data);
+      flash = r.ok ? { ok: true, msg: okMsg } : { ok: false, msg: `Gagal menyimpan ${CFG.accountsFile}: ${r.msg}` };
+      return r.ok;
+    };
+
+    if (p === '/numbers' && req.method === 'GET') {
+      const f = flash; flash = null;
+      const d = akunData();
+      return html(pages.numbersPage({
+        def: { phone: CFG.botNumber !== '-' ? CFG.botNumber : '', live: current },
+        accounts: d.accounts, live: (id) => state.getAccount(id), usage: db.accountStatsToday(),
+        admin: d.admin, appLabel: appLabelFn(), authDir: CFG.authAccountsDir,
+        defaultAccountId: CFG.defaultAccountId, flash: f, gatewayLabel
+      }));
+    }
+
+    if (p === '/numbers/admin' && req.method === 'POST') {
+      const form = parseForm(await readBody(req));
+      const phone = ops.normalisasiNomor(form.phone);
+      const enabled = form.enabled === '1';
+      if (enabled && !phone) { flash = { ok: false, msg: 'Isi nomor WA Anda untuk menerima pemberitahuan' }; return redirect('/numbers'); }
+      const d = akunData();
+      d.admin = { enabled, phone };
+      simpanAkun(d, enabled ? `Pemberitahuan dikirim ke ${phone}` : 'Pemberitahuan ke nomor Anda dimatikan');
+      log.warn({ enabled }, 'Ubah nomor pemberitahuan admin');
+      return redirect('/numbers');
+    }
+
+    if (p === '/numbers/add' && req.method === 'POST') {
+      const form = parseForm(await readBody(req));
+      const id = String(form.id || '').trim().toLowerCase();
+      const label = String(form.label || '').trim().slice(0, 60);
+      const phone = ops.normalisasiNomor(form.phone);
+      const d = akunData();
+      const adm = akunfile.parseAdmins(form.admins);
+      if (!akunfile.ID_RE.test(id)) flash = { ok: false, msg: 'ID nomor: huruf kecil, angka, - atau _ (2–32 karakter)' };
+      else if (id === CFG.defaultAccountId) flash = { ok: false, msg: `"${id}" dipakai nomor default` };
+      else if (d.accounts.some((a) => a.id === id)) flash = { ok: false, msg: `Nomor "${id}" sudah ada` };
+      else if (!label || !phone) flash = { ok: false, msg: 'Nama tampilan dan nomor WA wajib diisi' };
+      else if (d.accounts.some((a) => a.phone === phone) || phone === ops.normalisasiNomor(CFG.botNumber)) flash = { ok: false, msg: `Nomor ${phone} sudah terdaftar` };
+      else if (!adm.ok) flash = { ok: false, msg: adm.msg };
+      else {
+        d.accounts.push({ id, label, phone, status: 'active', apps: [], admins: adm.admins, created_at: new Date().toISOString() });
+        if (simpanAkun(d, `Nomor "${label}" ditambahkan. Kode QR muncul dalam beberapa detik.`)) {
+          log.warn({ id }, 'Tambah nomor WA dari panel');
+          return redirect(`/pairing?akun=${encodeURIComponent(id)}`);
+        }
+      }
+      return redirect('/numbers');
+    }
+
+    if (p === '/numbers/edit' && req.method === 'POST') {
+      const form = parseForm(await readBody(req));
+      const d = akunData();
+      const a = d.accounts.find((x) => x.id === String(form.id || ''));
+      const phone = ops.normalisasiNomor(form.phone);
+      const label = String(form.label || '').trim().slice(0, 60);
+      const adm = akunfile.parseAdmins(form.admins, a ? a.admins : []);
+      if (!a) flash = { ok: false, msg: 'Nomor tidak ditemukan' };
+      else if (!label || !phone) flash = { ok: false, msg: 'Nama tampilan dan nomor WA wajib diisi' };
+      else if (d.accounts.some((x) => x !== a && x.phone === phone)) flash = { ok: false, msg: `Nomor ${phone} sudah dipakai` };
+      else if (!adm.ok) flash = { ok: false, msg: adm.msg };
+      else {
+        Object.assign(a, { label, phone, admins: adm.admins });
+        simpanAkun(d, `Nomor "${label}" diperbarui`);
+        log.warn({ id: a.id }, 'Ubah nomor WA dari panel');
+      }
+      return redirect('/numbers');
+    }
+
+    if (p === '/numbers/toggle' && req.method === 'POST') {
+      const form = parseForm(await readBody(req));
+      const d = akunData();
+      const a = d.accounts.find((x) => x.id === String(form.id || ''));
+      if (a) {
+        a.status = a.status === 'disabled' ? 'active' : 'disabled';
+        simpanAkun(d, `${a.label} ${a.status === 'disabled' ? 'dinonaktifkan' : 'diaktifkan'}`);
+        log.warn({ id: a.id, status: a.status }, 'Ubah status nomor WA');
+      }
+      return redirect('/numbers');
+    }
+
+    if (p === '/numbers/remove' && req.method === 'POST') {
+      const form = parseForm(await readBody(req));
+      const d = akunData();
+      const a = d.accounts.find((x) => x.id === String(form.id || ''));
+      if (!a) flash = { ok: false, msg: 'Nomor tidak ditemukan' };
+      else if (a.apps.length) flash = { ok: false, msg: 'Pindahkan dulu aplikasinya ke nomor lain' };
+      else {
+        d.accounts = d.accounts.filter((x) => x !== a);
+        simpanAkun(d, `Nomor "${a.label}" dihapus dari gateway. Data sesinya masih tersimpan; hapus bila tidak dipakai lagi: rm -rf ${path.join(CFG.authAccountsDir, a.id)}`);
+        log.warn({ id: a.id }, 'Hapus nomor WA dari panel');
+      }
+      return redirect('/numbers');
+    }
+
+    if (p === '/numbers/assign' && req.method === 'POST') {
+      const form = parseForm(await readBody(req));
+      const app = String(form.app || '').trim();
+      const id = String(form.account || '').trim();
+      const back = ['/apps', '/integrations', '/numbers'].includes(form.back) ? form.back : '/numbers';
+      const d = akunData();
+      if (!app) { flash = { ok: false, msg: 'Aplikasi tidak dikenal' }; return redirect(back); }
+      if (!akunfile.setAkunApp(d, app, id || null)) { flash = { ok: false, msg: 'Nomor tidak ditemukan' }; return redirect(back); }
+      const nama = id ? (d.accounts.find((x) => x.id === id) || {}).label : 'nomor default';
+      simpanAkun(d, `${appLabelFn()(app)} kini memakai ${nama}. Berlaku dalam beberapa detik.`);
+      log.warn({ app, account: id || CFG.defaultAccountId }, 'Ubah nomor aplikasi');
+      return redirect(back);
+    }
+
     if (p === '/' ) {
       const procs = await ops.pm2ListCached();
       const range = url.searchParams.get('r') === '14h' ? '14h' : '24j';
@@ -299,12 +469,14 @@ const server = http.createServer(async (req, res) => {
       const f = ['all', 'in', 'out', 'fail', 'fwd'].includes(url.searchParams.get('f')) ? url.searchParams.get('f') : 'all';
       const client = (url.searchParams.get('client') || '').trim().slice(0, 64);
       const qtext = (url.searchParams.get('q') || '').trim().slice(0, 64);
+      const account = (url.searchParams.get('akun') || '').trim().slice(0, 32);
       const PAGE = 100;
       const page = Math.max(1, Math.min(1000, parseInt(url.searchParams.get('page') || '1', 10) || 1));
-      const fetched = arr(db.messages(PAGE + 1, { filter: f, client, q: qtext, offset: (page - 1) * PAGE }));
+      const fetched = arr(db.messages(PAGE + 1, { filter: f, client, q: qtext, account, offset: (page - 1) * PAGE }));
       return html(pages.messages({
         rows: fetched.slice(0, PAGE), hasNext: fetched.length > PAGE, page,
-        filter: f, client, q: qtext,
+        filter: f, client, q: qtext, account,
+        accounts: [{ id: CFG.defaultAccountId, label: 'Nomor default' }, ...numberList()],
         clients: arr(db.clientIds()),
         byTarget: arr(db.failuresByTarget()),
         fails: db.failureBreakdown(), gatewayLabel
@@ -335,6 +507,22 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (p === '/pairing') {
+      const akun = (url.searchParams.get('akun') || '').trim();
+      const numbers = numberList();
+      if (akun && numbers.some((n) => n.id === akun)) {
+        const st = state.getAccount(akun);
+        let svgA = null;
+        if (st.qr) {
+          try { svgA = await QRCode.toString(st.qr, { type: 'svg', margin: 0, width: 260 }); }
+          catch (err) { log.error({ err: err.message }, 'Gagal membuat gambar QR'); }
+        }
+        const dir = path.join(CFG.authAccountsDir, akun);
+        return html(pages.pairing({
+          current: st, qrSvg: svgA, qrAt: st.qrAt, numbers, akun, gatewayLabel,
+          authCmd: `rm -rf ${dir}/*`,
+          restartCmd: `rm -rf ${dir}/*\n# lalu di panel: Nomor WA -> Nonaktifkan, kemudian Aktifkan lagi`
+        }));
+      }
       const { qr, qrAt } = state.getQr();
       let svg = null;
       if (qr) {
@@ -347,13 +535,13 @@ const server = http.createServer(async (req, res) => {
       // Perintah hapus sesi mengikuti AUTH_DIR di .env gateway (relatif terhadap folder gateway)
       const authDir = ops.readEnvValue(CFG.gatewayEnv, 'AUTH_DIR') || registry.SERVICES[0].keys.find((k) => k.key === 'AUTH_DIR').def;
       const authAbs = path.resolve(path.dirname(CFG.gatewayEnv), authDir);
-      return html(pages.pairing({ current, qrSvg: svg, qrAt, authCmd: `rm -rf ${authAbs}/*`, gatewayLabel }));
+      return html(pages.pairing({ current, qrSvg: svg, qrAt, authCmd: `rm -rf ${authAbs}/*`, gatewayLabel, numbers }));
     }
 
     if (p === '/apps' && req.method === 'GET') {
       const f = flash; flash = null;
       const t = lastToken; lastToken = null; // tampil sekali saja
-      return html(pages.apps({ apps: ops.readApps(CFG.gatewayEnv), flash: f, newToken: t, gatewayLabel }));
+      return html(pages.apps({ apps: ops.readApps(CFG.gatewayEnv), flash: f, newToken: t, gatewayLabel, numbers: numberList(), accountOf: accountOfFn() }));
     }
 
     if (p === '/apps/add' && req.method === 'POST') {
@@ -379,6 +567,10 @@ const server = http.createServer(async (req, res) => {
       const sisa = ops.readApps(CFG.gatewayEnv).filter((a) => a.name !== nama);
       const r = ops.writeApps(CFG.gatewayEnv, sisa);
       if (r.ok) r.msg = `Aplikasi "${nama}" dihapus — gateway memuatnya otomatis dalam beberapa detik.`;
+      if (r.ok) {
+        const d = akunData();
+        if (akunfile.akunApp(d, nama)) { akunfile.buangApp(d, nama); akunfile.simpan(CFG.accountsFile, d); }
+      }
       log.warn({ nama, ok: r.ok }, 'Hapus aplikasi dari panel');
       flash = r;
       return redirect('/apps');
@@ -422,7 +614,7 @@ const server = http.createServer(async (req, res) => {
       const t = lastApiToken; lastApiToken = null; // tampil sekali saja
       return html(pages.integrations({
         clients: ops.bacaKlien(CFG.clientsFile), stats: db.clientStats(), flash: f, newToken: t,
-        apiBase: CFG.apiBase, botNumber: CFG.botNumber, gatewayLabel
+        apiBase: CFG.apiBase, botNumber: CFG.botNumber, gatewayLabel, numbers: numberList(), accountOf: accountOfFn()
       }));
     }
 
@@ -465,6 +657,14 @@ const server = http.createServer(async (req, res) => {
         };
       } else {
         flash = { ok: false, msg: r.msg };
+      }
+      const akunPilih = String(form.account || '').trim();
+      if (r.ok && akunPilih) {
+        const d = akunData();
+        if (akunfile.setAkunApp(d, `api/${id}`, akunPilih)) {
+          const ra = akunfile.simpan(CFG.accountsFile, d);
+          if (!ra.ok) flash = { ok: false, msg: `Aplikasi ditambahkan, tetapi pilihan nomor gagal disimpan: ${ra.msg}` };
+        }
       }
       sinkronGatewayApps();
       log.warn({ id, ok: r.ok }, 'Tambah klien API dari panel');
@@ -555,6 +755,10 @@ const server = http.createServer(async (req, res) => {
       const sisa = ops.bacaKlien(CFG.clientsFile).filter((c) => c.id !== id);
       const r = ops.simpanKlien(CFG.clientsFile, sisa);
       flash = r.ok ? { ok: true, msg: `Aplikasi "${id}" dihapus` } : { ok: false, msg: r.msg };
+      if (r.ok) {
+        const d = akunData();
+        if (akunfile.akunApp(d, `api/${id}`)) { akunfile.buangApp(d, `api/${id}`); akunfile.simpan(CFG.accountsFile, d); }
+      }
       sinkronGatewayApps();
       log.warn({ id, ok: r.ok }, 'Hapus klien API');
       return redirect('/integrations');
